@@ -27,11 +27,11 @@ keyko calls the `sops` binary (3.9 or later). Where `sops` is not on `PATH`, key
 **npm**, for JavaScript projects and for build platforms that run `npm`/`pnpm install` (Cloudflare Pages, Netlify, Vercel):
 
 ```bash
-pnpm add -D keyko
+pnpm add -D @pokedotdev/keyko
 pnpm exec keyko run dev -- pnpm dev
 ```
 
-The `keyko` package pulls in the binary for the machine from `@pokedotdev/keyko-linux-x64`, `keyko-linux-arm64`, `keyko-darwin-x64` or `keyko-darwin-arm64`. They are optional dependencies with no install scripts, so the lockfile's integrity hashes pin the binary.
+The `@pokedotdev/keyko` package pulls in the binary for the machine from `@pokedotdev/keyko-linux-x64`, `keyko-linux-arm64`, `keyko-darwin-x64` or `keyko-darwin-arm64`. They are optional dependencies with no install scripts, so the lockfile's integrity hashes pin the binary.
 
 **Nix.** Add the flake as an input; its `keyko` package has `sops` wrapped in.
 
@@ -48,7 +48,7 @@ The `keyko` package pulls in the binary for the machine from `@pokedotdev/keyko-
 **Release binaries.** Each `v*` tag publishes `keyko-{linux,darwin}-{amd64,arm64}` (static on Linux), `keyko-server-linux-{amd64,arm64}` and `SHA256SUMS`. [`scripts/install.sh`](scripts/install.sh) downloads a pinned version and checks it against a pinned checksum. Copy it into your project, so the checksum lives in your git:
 
 ```bash
-scripts/install-keyko.sh 0.4.0 <sha256 of keyko-linux-amd64> .cache/keyko
+scripts/install-keyko.sh 0.4.1 <sha256 of keyko-linux-amd64> .cache/keyko
 ```
 
 While this repository is private, downloads need `KEYKO_GITHUB_TOKEN` (a token that can read it).
