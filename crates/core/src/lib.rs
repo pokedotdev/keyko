@@ -72,7 +72,7 @@ pub fn parse_key_env_var(var: &str) -> Option<(String, String)> {
 pub struct KeysResponse {
     pub project: String,
     pub login: String,
-    /// Level name to its age private key (`AGE-SECRET-KEY-1...`).
+    /// Level name to its age private key (`AGE-SECRET-KEY-PQ-1...`, or legacy `AGE-SECRET-KEY-1...`).
     pub keys: BTreeMap<String, String>,
 }
 
@@ -229,25 +229,49 @@ fn push_literal(out: &mut String, c: char) {
     out.push(c);
 }
 
-/// A new age X25519 key pair: (private `AGE-SECRET-KEY-1...`, public `age1...`).
+/// A new age hybrid post-quantum key pair (`mlkem768x25519`: private `AGE-SECRET-KEY-PQ-1...`,
+/// public `age1pq1...`).
 pub fn generate_key() -> (String, String) {
-    let identity = age::x25519::Identity::generate();
+    let identity = age::pq::Identity::generate();
     let public = identity.to_public().to_string();
     (identity.to_string().expose_secret().to_string(), public)
 }
 
-/// The public key of an age private key.
+/// The public key of an age private key (post-quantum `AGE-SECRET-KEY-PQ-1...` or legacy X25519
+/// `AGE-SECRET-KEY-1...`).
 pub fn public_key_of(private: &str) -> Option<String> {
-    private
-        .trim()
+    let trimmed = private.trim();
+    if let Ok(identity) = trimmed.parse::<age::pq::Identity>() {
+        return Some(identity.to_public().to_string());
+    }
+    trimmed
         .parse::<age::x25519::Identity>()
         .ok()
         .map(|i| i.to_public().to_string())
 }
 
-/// Whether a string is an age X25519 public key.
-pub fn is_public_key(key: &str) -> bool {
+/// Whether a string is a post-quantum hybrid age public key (`age1pq1...`).
+pub fn is_pq_public_key(key: &str) -> bool {
+    key.parse::<age::pq::Recipient>().is_ok()
+}
+
+/// Whether a string is a legacy X25519 age public key (`age1...`).
+#[allow(deprecated)] // Kept intentionally for backwards compatibility with legacy keys.
+pub fn is_legacy_public_key(key: &str) -> bool {
     key.parse::<age::x25519::Recipient>().is_ok()
+}
+
+/// Whether a string is a supported age public key (post-quantum hybrid or legacy X25519).
+pub fn is_public_key(key: &str) -> bool {
+    is_pq_public_key(key) || is_legacy_public_key(key)
+}
+
+/// A compact representation of long public keys (such as `age1pq1...`) for terminal output.
+pub fn short_public_key(key: &str) -> String {
+    if key.len() <= 68 || !key.is_ascii() {
+        return key.to_string();
+    }
+    format!("{}...{}", &key[..16], &key[key.len() - 8..])
 }
 
 #[cfg(test)]
@@ -315,11 +339,35 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // Generates a legacy X25519 key to verify backwards compatibility.
     fn keys() {
         let (private, public) = generate_key();
-        assert!(private.starts_with("AGE-SECRET-KEY-1"));
+        assert!(private.starts_with("AGE-SECRET-KEY-PQ-1"));
+        assert!(public.starts_with("age1pq1"));
+        assert!(is_pq_public_key(&public));
+        assert!(!is_legacy_public_key(&public));
         assert!(is_public_key(&public));
         assert_eq!(public_key_of(&private).as_deref(), Some(public.as_str()));
+        let short = short_public_key(&public);
+        assert!(short.len() < public.len());
+        assert!(short.starts_with("age1pq1"));
+        assert!(short.contains("..."));
+
+        let legacy_id = age::x25519::Identity::generate();
+        let legacy_priv = legacy_id.to_string().expose_secret().to_string();
+        let legacy_pub = legacy_id.to_public().to_string();
+        assert!(legacy_priv.starts_with("AGE-SECRET-KEY-1"));
+        assert!(legacy_pub.starts_with("age1"));
+        assert!(!is_pq_public_key(&legacy_pub));
+        assert!(is_legacy_public_key(&legacy_pub));
+        assert!(is_public_key(&legacy_pub));
+        assert_eq!(
+            public_key_of(&legacy_priv).as_deref(),
+            Some(legacy_pub.as_str())
+        );
+        assert_eq!(short_public_key(&legacy_pub), legacy_pub);
+
         assert_eq!(public_key_of("nope"), None);
+        assert!(!is_public_key("nope"));
     }
 }

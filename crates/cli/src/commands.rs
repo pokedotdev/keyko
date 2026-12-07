@@ -7,7 +7,9 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use keyko_core::{generate_key, is_public_key, key_env_var, valid_name};
+use keyko_core::{
+    generate_key, is_pq_public_key, is_public_key, key_env_var, short_public_key, valid_name,
+};
 
 use crate::config::{AppKind, Config, Project};
 use crate::dokploy::Dokploy;
@@ -23,14 +25,17 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
     let cmd = match cmd {
         Cmd::Init { name, project } => return init(&cwd, name, project),
         Cmd::Join { name, no_push } => return join(&cwd, name, no_push),
+        Cmd::Keygen { upgrade: true, .. } => return keygen_upgrade(&cwd),
         other => other,
     };
     let ctx = Ctx {
         project: Project::find(&cwd)?,
     };
     match cmd {
-        Cmd::Init { .. } | Cmd::Join { .. } => unreachable!("handled above"),
-        Cmd::People { cmd } => ctx.people(cmd.unwrap_or(PeopleCmd::List)),
+        Cmd::Init { .. } | Cmd::Join { .. } | Cmd::Keygen { upgrade: true, .. } => {
+            unreachable!("handled above")
+        }
+        Cmd::People { full, cmd } => ctx.people(cmd.unwrap_or(PeopleCmd::List { full }), full),
         Cmd::Run {
             target,
             optional,
@@ -63,12 +68,12 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
         }
         Cmd::Unset { target, name } => ctx.unset(&target, &name),
         Cmd::Edit { target } => ctx.edit(&target),
-        Cmd::Check { remote } => {
-            ctx.check()?;
+        Cmd::Check { remote, strict } => {
+            ctx.check(strict)?;
             if remote { ctx.check_remote() } else { Ok(()) }
         }
-        Cmd::Recipients { target } => ctx.recipients(target.as_deref()),
-        Cmd::Rekey => ctx.rekey(),
+        Cmd::Recipients { target, full } => ctx.recipients(target.as_deref(), full),
+        Cmd::Rekey { rotate } => ctx.rekey(rotate),
         Cmd::Revoke { public_key } => ctx.revoke(&public_key),
         Cmd::MergeFix { target } => ctx.merge_fix(&target),
         Cmd::Sync {
@@ -79,13 +84,17 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
         } => ctx.sync(&target, dry_run, yes, deploy),
         Cmd::Pair(pair) => ctx.pair(pair),
         Cmd::Keygen {
-            level: None, out, ..
+            level: None,
+            out,
+            upgrade: false,
+            ..
         } => ctx.keygen_break_glass(out),
         Cmd::Keygen {
             level: Some(level),
             out,
             deploy,
             yes,
+            upgrade: false,
         } => ctx.keygen_level(&level, out, deploy, yes),
         Cmd::RotateLevel {
             level,
@@ -252,6 +261,118 @@ fn ensure_personal_key() -> Result<(KeyFile, bool)> {
     Ok((file, true))
 }
 
+/// Rewrites a private key file atomically with mode 0600.
+fn write_private_replace(file: &Path, content: &str) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".keyko-upgrade-{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
+    if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", tmp.display()));
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, file) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot update {}: {e}", file.display()));
+    }
+    Ok(())
+}
+
+/// Upgrades the personal key file to post-quantum hybrid (keeping any legacy key below it so
+/// unmigrated projects still open), and updates the current project if inside one.
+fn keygen_upgrade(cwd: &Path) -> Result<()> {
+    if crate::keys::is_agent() {
+        return fail(
+            "agents cannot upgrade personal keys; ask the user to run it: keyko keygen --upgrade",
+        );
+    }
+    let path = personal_key_file();
+    if !path.exists() {
+        ensure_personal_key()?;
+    } else {
+        let Some(file) = KeyFile::read(&path) else {
+            return fail(format!(
+                "{} holds no age key; move it away, then run: keyko keygen --upgrade",
+                path.display()
+            ));
+        };
+        if !file.has_pq() {
+            let (pq_priv, pq_pub) = generate_key();
+            let old_text = read(&path)?;
+            let updated = format!(
+                "# keyko personal key (post-quantum)\n# public key: {pq_pub}\n{pq_priv}\n\n{old_text}"
+            );
+            write_private_replace(&path, &updated)?;
+            info(&format!(
+                "added a post-quantum key to {} above your legacy key so unmigrated projects keep opening",
+                path.display()
+            ));
+        }
+    }
+    let file = KeyFile::read(&path).ok_or_else(|| format!("cannot read {}", path.display()))?;
+    let pq_pub = file
+        .preferred_public()
+        .ok_or_else(|| format!("{} holds no age key", path.display()))?
+        .to_string();
+    if let Ok(project) = Project::find(cwd) {
+        let mine = Keys::new(&project).mine();
+        match mine.person {
+            Some((name, current_key)) if !is_pq_public_key(&current_key) => {
+                let ctx = Ctx { project };
+                match ctx.add_person(&name, Some(&pq_pub), &[], None, None) {
+                    Ok(Some(added)) => {
+                        info(&format!(
+                            "upgraded {name} in {} to a post-quantum key; re-encrypted {} files with new data keys. Commit and push secrets/",
+                            added.updated.config().project,
+                            added.count
+                        ));
+                        added.print_rotate()?;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        crate::warn(&e);
+                        println!(
+                            "Ask a maintainer of {} to run:\n\n  keyko people add {name} {pq_pub}",
+                            ctx.config().project
+                        );
+                    }
+                }
+            }
+            Some((name, _)) => {
+                println!(
+                    "{name} in {} already uses a post-quantum key.",
+                    project.config.project
+                );
+            }
+            None => {
+                println!("Your post-quantum public key: {pq_pub}");
+                println!(
+                    "Ask a maintainer of {} to run (it holds no secret):\n\n  keyko people add {} {pq_pub} --levels {}",
+                    project.config.project,
+                    suggested_name(),
+                    default_level(&project.config)
+                );
+            }
+        }
+    } else {
+        println!("Your post-quantum public key: {pq_pub}");
+        println!(
+            "Run `keyko keygen --upgrade` inside each project you belong to in order to migrate it."
+        );
+    }
+    Ok(())
+}
+
 /// The level someone new gets unless told otherwise.
 fn default_level(config: &Config) -> String {
     let all = config.all_levels();
@@ -283,7 +404,12 @@ fn join(cwd: &Path, name: Option<String>, no_push: bool) -> Result<()> {
     }
     let name = person_name(name)?;
     let (file, _) = ensure_personal_key()?;
-    let public = &file.public[0];
+    let public = file.preferred_public().expect("key file has a key");
+    if !is_pq_public_key(public) {
+        crate::warn(
+            "your personal key is a legacy X25519 key; upgrade it with: keyko keygen --upgrade",
+        );
+    }
     println!("Your public key: {public}");
     match project {
         Some(p) => {
@@ -359,7 +485,15 @@ fn accept_invite(project: Project, code: &str, no_push: bool) -> Result<()> {
         git.require_clean()?;
     }
     let (file, _) = ensure_personal_key()?;
-    let mine = file.public[0].clone();
+    let mine = file
+        .preferred_public()
+        .expect("key file has a key")
+        .to_string();
+    if !is_pq_public_key(&mine) {
+        crate::warn(
+            "your personal key is a legacy X25519 key; upgrade it with: keyko keygen --upgrade",
+        );
+    }
     let ctx = Ctx { project };
     let added = ctx
         .add_person(&name, Some(&mine), &[], None, Some(KeyEnv::Keys(private)))?
@@ -408,9 +542,18 @@ fn init(cwd: &Path, name: Option<String>, project: Option<String>) -> Result<()>
     };
     let name = person_name(name)?;
     let (file, _) = ensure_personal_key()?;
+    let key = file.preferred_public().expect("key file has a key");
+    let require_pq = if is_pq_public_key(key) {
+        "require_pq = true\n"
+    } else {
+        crate::warn(
+            "your personal key is a legacy X25519 key; upgrade it with: keyko keygen --upgrade",
+        );
+        ""
+    };
     let text = format!(
         r#"project = "{project}"
-
+{require_pq}
 # People open files with their own age key. Someone new runs `keyko join` and sends you the
 # command it prints: keyko people add NAME KEY --levels dev
 [people]
@@ -438,8 +581,7 @@ env = "production"
 [[branches]]
 branch = "*"
 env = "preview"
-"#,
-        key = file.public[0]
+"#
     );
     Config::parse(&text)?;
     let dir = root.join("secrets");
@@ -642,12 +784,13 @@ impl Ctx {
         self.sops()?.interactive(&key, &["edit", &path_str(&file)?])
     }
 
-    fn check(&self) -> Result<()> {
+    fn check(&self, strict: bool) -> Result<()> {
         let mut failed = false;
         let mut problem = |m: String| {
             eprintln!("keyko: {m}");
             failed = true;
         };
+        let enforce_pq = strict || self.config().require_pq;
         let p = &self.project;
         for file in p.all_files() {
             let (rel, show) = (p.rel(&file), p.show(&file));
@@ -663,17 +806,38 @@ impl Ctx {
             {
                 problem(format!("{show} has a value that is not encrypted"));
             }
+            let have: BTreeSet<String> = dotenv::recipients(&text).into_iter().collect();
             match self.config().recipients_for(&rel) {
                 Err(e) => problem(e),
                 Ok(want) => {
                     let want: BTreeSet<String> = want.into_iter().map(|(k, _)| k).collect();
-                    let have: BTreeSet<String> = dotenv::recipients(&text).into_iter().collect();
                     if want != have {
                         problem(format!(
                             "{show} is not encrypted for its recipients in secrets/config.toml; run keyko rekey"
                         ));
                     }
                 }
+            }
+            for key in have.iter().filter(|k| !is_pq_public_key(k)) {
+                let msg = format!(
+                    "{show} is encrypted for a legacy X25519 key ({}); migrate to post-quantum keys and run keyko rekey --rotate",
+                    short_public_key(key)
+                );
+                if enforce_pq {
+                    problem(msg);
+                } else {
+                    crate::warn(&msg);
+                }
+            }
+        }
+        for (label, _) in self.config().legacy_keys() {
+            let msg = format!(
+                "{label} in secrets/config.toml uses a legacy X25519 key; migrate to post-quantum keys"
+            );
+            if enforce_pq {
+                problem(msg);
+            } else {
+                crate::warn(&msg);
             }
         }
         // An invite code opens its levels until it is used; an old one is likely forgotten.
@@ -935,10 +1099,22 @@ impl Ctx {
         Ok(())
     }
 
-    fn recipients(&self, target: Option<&str>) -> Result<()> {
-        let line = |key: &str| match self.config().label_of(key) {
-            Some(label) => format!("{key}  ({label})"),
-            None => format!("{key}  (not in secrets/config.toml)"),
+    fn recipients(&self, target: Option<&str>, full: bool) -> Result<()> {
+        let line = |key: &str| {
+            let shown = if full {
+                key.to_string()
+            } else {
+                short_public_key(key)
+            };
+            let legacy = if is_pq_public_key(key) {
+                ""
+            } else {
+                ", legacy x25519"
+            };
+            match self.config().label_of(key) {
+                Some(label) => format!("{shown}  ({label}{legacy})"),
+                None => format!("{shown}  (not in secrets/config.toml{legacy})"),
+            }
         };
         if let Some(target) = target {
             let file = self.existing(target)?;
@@ -974,21 +1150,53 @@ impl Ctx {
         Ok(())
     }
 
-    fn rekey(&self) -> Result<()> {
+    fn rekey(&self, rotate: bool) -> Result<()> {
         if self.project.write_sops_yaml()? {
             info("updated secrets/.sops.yaml");
         }
         let files = self.project.all_files();
         let keys = Keys::new(&self.project);
         let key = keys.for_rewrite(&self.levels_of(&files)?)?;
+        let to_rotate: Vec<PathBuf> = if rotate {
+            files.clone()
+        } else {
+            let mut migrating = Vec::new();
+            for file in &files {
+                let rel = self.project.rel(file);
+                let want: BTreeSet<String> = self
+                    .config()
+                    .recipients_for(&rel)?
+                    .into_iter()
+                    .map(|(k, _)| k)
+                    .collect();
+                let has_removed_legacy = dotenv::recipients(&read(file)?)
+                    .into_iter()
+                    .any(|k| !is_pq_public_key(&k) && !want.contains(&k));
+                if has_removed_legacy {
+                    migrating.push(file.clone());
+                }
+            }
+            migrating
+        };
+        self.rotate_data_keys(&to_rotate, &key)?;
         self.update_keys(&files, &key)?;
-        info(&format!("rekeyed {} files", files.len()));
+        if to_rotate.is_empty() {
+            info(&format!("rekeyed {} files", files.len()));
+        } else {
+            info(&format!(
+                "rekeyed {} files (rotated data keys for {})",
+                files.len(),
+                to_rotate.len()
+            ));
+        }
         Ok(())
     }
 
     fn revoke(&self, public_key: &str) -> Result<()> {
         if !is_public_key(public_key) {
-            return fail(format!("{public_key} is not an age public key"));
+            return fail(format!(
+                "{public_key} is not an age public key (see full keys with: keyko recipients --full)"
+            ));
         }
         if self.config().label_of(public_key).is_some() {
             return fail(format!(
@@ -1008,7 +1216,7 @@ impl Ctx {
             info(&format!("no file is encrypted for {public_key}"));
             return Ok(());
         }
-        self.rekey()?;
+        self.rekey(false)?;
         let keys = Keys::new(&self.project);
         let key = keys.for_rewrite(&self.levels_of(&affected)?)?;
         self.rotate_data_keys(&affected, &key)?;
@@ -1235,7 +1443,8 @@ impl Ctx {
         self.deliver(&keys, level, &private, &public, out, deploy)?;
         self.set_level_public_key(level, &public)?;
         info(&format!(
-            "added level {level} ({public}) to secrets/config.toml; point [[files]] rules at it, then run keyko rekey"
+            "added level {level} ({}) to secrets/config.toml; point [[files]] rules at it, then run keyko rekey",
+            short_public_key(&public)
         ));
         Ok(())
     }
@@ -1294,7 +1503,10 @@ impl Ctx {
         // New data keys while the old level key still opens the files, then the new recipients.
         rotated.rotate_data_keys(&files, &old)?;
         rotated.update_keys(&files, &old)?;
-        info(&format!("level {level} is now {public}; commit secrets/"));
+        info(&format!(
+            "level {level} is now {}; commit secrets/",
+            short_public_key(&public)
+        ));
         info(&format!(
             "once no branch needs the old key, remove it from {} on the key server",
             key_env_var(&self.config().project, level)
@@ -1357,9 +1569,9 @@ impl Ctx {
         Ok(())
     }
 
-    fn people(&self, cmd: PeopleCmd) -> Result<()> {
+    fn people(&self, cmd: PeopleCmd, full: bool) -> Result<()> {
         match cmd {
-            PeopleCmd::List => self.people_list(),
+            PeopleCmd::List { full: list_full } => self.people_list(full || list_full),
             PeopleCmd::Add { name, key, levels } => self.people_add(&name, key.as_deref(), &levels),
             PeopleCmd::Invite {
                 name,
@@ -1371,7 +1583,7 @@ impl Ctx {
         }
     }
 
-    fn people_list(&self) -> Result<()> {
+    fn people_list(&self, full: bool) -> Result<()> {
         let people = &self.config().people;
         if people.is_empty() {
             info(
@@ -1391,9 +1603,18 @@ impl Ctx {
                 Some(day) => format!("  (invited {day}, not joined yet)"),
                 None => String::new(),
             };
+            let legacy = if is_pq_public_key(&person.key) {
+                ""
+            } else {
+                "  (legacy x25519)"
+            };
+            let key = if full {
+                person.key.clone()
+            } else {
+                short_public_key(&person.key)
+            };
             println!(
-                "{name:<width$}  {}  {}{you}{invited}",
-                person.key,
+                "{name:<width$}  {key}  {}{you}{invited}{legacy}",
                 person.levels.join(", ")
             );
         }
@@ -1543,7 +1764,7 @@ impl Ctx {
             && !is_public_key(key)
         {
             return fail(format!(
-                "{key} is not an age public key (age1...); they get theirs with: keyko join"
+                "{key} is not an age public key (age1pq1... or age1...); they get theirs with: keyko join"
             ));
         }
         let all = self.config().all_levels();
@@ -1557,7 +1778,7 @@ impl Ctx {
         let key = match (&old, key) {
             (None, None) => {
                 return fail(format!(
-                    "{name} is not in [people] yet; add them with the public key keyko join prints for them: keyko people add {name} age1... --levels {}",
+                    "{name} is not in [people] yet; add them with the public key keyko join prints for them: keyko people add {name} age1pq1... --levels {}",
                     if levels.is_empty() {
                         default_level(self.config())
                     } else {

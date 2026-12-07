@@ -20,5 +20,6 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "macros", "s
 toml = "1.2.1"
 
 [dev-dependencies]
+age = { version = "0.13", default-features = false, features = ["legacy"] }
 http-body-util = "0.1.5"
 tower = { version = "0.5.3", features = ["util"] }

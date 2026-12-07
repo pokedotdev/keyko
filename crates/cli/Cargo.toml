@@ -53,4 +53,5 @@ toml_edit = "0.25.19"
 ureq = "=3.5.1"
 
 [dev-dependencies]
+age = { version = "0.13", default-features = false, features = ["legacy"] }
 tempfile = "3.27.0"

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use keyko_core::{AGENT_LEVEL, AccessResponse, KeysResponse, public_key_of};
+use keyko_core::{AGENT_LEVEL, AccessResponse, KeysResponse, is_pq_public_key, public_key_of};
 
 use crate::config::Project;
 use crate::{Result, fail, warn};
@@ -65,28 +65,45 @@ pub fn personal_key_file() -> PathBuf {
 #[derive(Clone)]
 pub struct KeyFile {
     pub path: PathBuf,
-    /// `AGE-SECRET-KEY-1...` lines.
+    /// `AGE-SECRET-KEY-PQ-1...` or legacy `AGE-SECRET-KEY-1...` lines.
     pub private: Vec<String>,
     /// Their public keys, in the same order.
     pub public: Vec<String>,
 }
 
 impl KeyFile {
-    /// None when the file is missing or holds no key.
+    /// None when the file is missing or holds no valid key.
     pub fn read(path: &Path) -> Option<KeyFile> {
         let text = std::fs::read_to_string(path).ok()?;
-        let private: Vec<String> = text
+        let mut private = Vec::new();
+        let mut public = Vec::new();
+        for line in text
             .lines()
             .map(str::trim)
             .filter(|l| l.starts_with("AGE-SECRET-KEY-"))
-            .map(str::to_string)
-            .collect();
-        let public: Vec<String> = private.iter().filter_map(|k| public_key_of(k)).collect();
+        {
+            if let Some(pub_key) = public_key_of(line) {
+                private.push(line.to_string());
+                public.push(pub_key);
+            }
+        }
         (!private.is_empty()).then(|| KeyFile {
             path: path.to_path_buf(),
             private,
             public,
         })
+    }
+
+    pub fn has_pq(&self) -> bool {
+        self.public.iter().any(|k| is_pq_public_key(k))
+    }
+
+    pub fn preferred_public(&self) -> Option<&str> {
+        self.public
+            .iter()
+            .find(|k| is_pq_public_key(k))
+            .or_else(|| self.public.first())
+            .map(String::as_str)
     }
 }
 
@@ -104,11 +121,7 @@ impl Mine {
     pub fn public(&self) -> Option<&str> {
         match &self.person {
             Some((_, key)) => Some(key),
-            None => self
-                .files
-                .first()
-                .and_then(|f| f.public.first())
-                .map(String::as_str),
+            None => self.files.first().and_then(|f| f.preferred_public()),
         }
     }
 }

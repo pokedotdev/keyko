@@ -17,7 +17,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use keyko_core::{
     AccessResponse, DEFAULT_CAPABILITY, ErrorResponse, KeysResponse, OLD_CAPABILITY,
-    parse_key_env_var, public_key_of, valid_name,
+    parse_key_env_var, public_key_of, short_public_key, valid_name,
 };
 use serde::Deserialize;
 
@@ -75,7 +75,7 @@ impl Server {
             let mut publics = Vec::new();
             for key in &list {
                 match public_key_of(key) {
-                    Some(public) => publics.push(public),
+                    Some(public) => publics.push(short_public_key(&public)),
                     None => {
                         return Err(format!(
                             "{var} holds something that is not an age private key"
@@ -510,5 +510,34 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)] // Exercises mixed PQ + legacy X25519 keys during rotation.
+    async fn accepts_legacy_and_mixed_rotation_keys() {
+        use age::secrecy::ExposeSecret;
+
+        let legacy_id = age::x25519::Identity::generate();
+        let legacy_priv = legacy_id.to_string().expose_secret().to_string();
+        let (pq_priv, _) = keyko_core::generate_key();
+        let vars = vec![
+            (
+                "KEYKO_KEY__MYAPP__DEV".to_string(),
+                format!("{pq_priv}, {legacy_priv}"),
+            ),
+            ("KEYKO_KEY__MYAPP__LEGACY".to_string(), legacy_priv.clone()),
+        ];
+        let caps = caps(r#"{"projects":{"myapp":["dev","legacy"]}}"#);
+        let h = [
+            ("Tailscale-User-Login", "alice@example.com"),
+            ("Tailscale-App-Capabilities", caps.as_str()),
+        ];
+        let router = Server::from_env(vars.into_iter(), CAP.into(), BTreeMap::new())
+            .unwrap()
+            .router();
+        let (status, body) = call(&router, "/v1/keys/myapp?levels=dev,legacy", &h).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["keys"]["dev"], format!("{pq_priv},{legacy_priv}"));
+        assert_eq!(body["keys"]["legacy"], legacy_priv);
     }
 }

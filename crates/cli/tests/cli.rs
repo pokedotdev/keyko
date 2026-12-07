@@ -11,7 +11,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
 use fake::{Fake, Request, serve};
-use keyko_core::generate_key;
+use keyko_core::{generate_key, short_public_key};
 use serde_json::{Value, json};
 
 fn has_sops() -> bool {
@@ -37,6 +37,15 @@ struct Key {
 
 fn key() -> Key {
     let (private, public) = generate_key();
+    Key { private, public }
+}
+
+#[allow(deprecated)] // Generates legacy X25519 keys to test backwards compatibility.
+fn legacy_key() -> Key {
+    use age::secrecy::ExposeSecret;
+    let identity = age::x25519::Identity::generate();
+    let public = identity.to_public().to_string();
+    let private = identity.to_string().expose_secret().to_string();
     Key { private, public }
 }
 
@@ -727,8 +736,16 @@ fn checks_encryption_recipients_and_environments() {
     let ci_env = [("SOPS_AGE_KEY", ci.private.as_str())];
     assert_eq!(repo.value("beta/pages", "B", &ci_env).stdout, "2");
     let recipients = repo.run(&["recipients", "beta/pages"]).stdout;
-    assert!(recipients.contains(&format!("{}  (machine ci)", ci.public)));
+    assert!(
+        recipients.contains(&format!("{}  (machine ci)", short_public_key(&ci.public))),
+        "{recipients}"
+    );
     assert!(recipients.contains("(level preview)") && recipients.contains("(break-glass)"));
+    let full_recipients = repo.run(&["recipients", "--full", "beta/pages"]).stdout;
+    assert!(
+        full_recipients.contains(&format!("{}  (machine ci)", ci.public)),
+        "{full_recipients}"
+    );
 }
 
 #[test]
@@ -758,6 +775,12 @@ fn revokes_a_key_with_new_data_keys_and_lists_what_it_could_read() {
     assert!(
         !repo
             .run(&["recipients"])
+            .stdout
+            .contains(&short_public_key(&repo.pages.public))
+    );
+    assert!(
+        !repo
+            .run(&["recipients", "--full"])
             .stdout
             .contains(&repo.pages.public)
     );
@@ -1301,8 +1324,12 @@ fn people_join_get_added_and_removed_without_a_key_server() {
     }
     assert_eq!(repo.value("production/api", "P", &as_alice).stdout, "p");
     assert!(repo.run(&["check"]).ok());
+    assert!(repo.run(&["recipients", "dev"]).stdout.contains(&format!(
+        "{}  (person alice)",
+        short_public_key(&alice.public)
+    )));
     assert!(
-        repo.run(&["recipients", "dev"])
+        repo.run(&["recipients", "--full", "dev"])
             .stdout
             .contains(&format!("{}  (person alice)", alice.public))
     );
@@ -1406,8 +1433,21 @@ fn people_join_get_added_and_removed_without_a_key_server() {
     let list = repo.run_env(&["people"], "", &as_alice).stdout;
     assert!(list.contains("dev, preview, production  (you)"), "{list}");
     assert!(
-        list.contains(&format!("bob    {bob_public}  dev, production\n")),
+        list.contains(&format!(
+            "bob    {}  dev, production\n",
+            short_public_key(&bob_public)
+        )),
         "{list}"
+    );
+    let full_list = repo.run_env(&["people", "--full"], "", &as_alice).stdout;
+    assert!(
+        full_list.contains(&format!("bob    {bob_public}  dev, production\n")),
+        "{full_list}"
+    );
+    assert_eq!(
+        repo.run_env(&["people", "list", "--full"], "", &as_alice)
+            .stdout,
+        full_list
     );
     let data_key = |t: &str| {
         t.lines()
@@ -1609,7 +1649,8 @@ fn invites_someone_who_joins_with_one_command() {
         "{}",
         r.stderr
     );
-    assert!(!r.all().contains(&code[15..]));
+    let invite_secret = code.strip_prefix("KEYKO-INVITE-").unwrap();
+    assert!(!r.all().contains(invite_secret));
     let bob_public = std::fs::read_to_string(&bob_file)
         .unwrap()
         .lines()
@@ -1643,7 +1684,7 @@ fn invites_someone_who_joins_with_one_command() {
     // Alice pulls: the code no longer opens anything, and cannot be used again.
     git_out(&repo.root, &["pull", "-q", "--ff-only"]);
     assert!(repo.run(&["check"]).ok());
-    let invite_key = format!("AGE-SECRET-KEY-{}", &code[15..]);
+    let invite_key = format!("AGE-SECRET-KEY-{invite_secret}");
     let r = repo.run_env(
         &["run", "dev", "--", "true"],
         "",
@@ -1879,6 +1920,8 @@ fn init_starts_a_project_opened_by_your_own_key() {
     assert!(r.ok(), "{}", r.stderr);
     let config = std::fs::read_to_string(root.join("secrets/config.toml")).unwrap();
     assert!(config.contains("project = \"my-app\""), "{config}");
+    assert!(config.contains("require_pq = true"), "{config}");
+    assert!(config.contains("age1pq1"), "{config}");
     assert!(key_file.is_file());
     assert!(keyko(&["set", "dev", "A"], "a").ok());
     let r = keyko(&["run", "dev", "--", "sh", "-c", "printf %s $A"], "");
@@ -1889,5 +1932,262 @@ fn init_starts_a_project_opened_by_your_own_key() {
         keyko(&["join"], "")
             .stdout
             .starts_with("You are alice in my-app")
+    );
+}
+
+#[test]
+fn legacy_x25519_keys_remain_compatible_and_warn_on_check() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    let alice = legacy_key();
+    let legacy_dev = legacy_key();
+    let legacy_prod = legacy_key();
+    let legacy_bg = legacy_key();
+    let legacy_pages = legacy_key();
+    {
+        let mut held = repo.held.lock().unwrap();
+        held.insert("dev".into(), legacy_dev.private.clone());
+        held.insert("production".into(), legacy_prod.private.clone());
+    }
+    let config = format!(
+        r#"project = "demo"
+break_glass = ["{bg}"]
+
+[levels]
+dev = "{dev}"
+production = "{prod}"
+
+[people]
+alice = {{ key = "{alice}", levels = ["dev"] }}
+
+[machines]
+pages = "{pages}"
+
+[[files]]
+path = "dev.env"
+level = "dev"
+
+[[files]]
+path = "*"
+level = "production"
+machines = ["pages"]
+
+[[branches]]
+branch = "main"
+env = "production"
+"#,
+        bg = legacy_bg.public,
+        dev = legacy_dev.public,
+        prod = legacy_prod.public,
+        alice = alice.public,
+        pages = legacy_pages.public,
+    );
+    std::fs::write(repo.path("secrets/config.toml"), &config).unwrap();
+    let alice_file = key_file(&repo, "alice", &alice);
+    let as_alice = [
+        ("KEYKO_KEY_FILE", alice_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    repo.set_as("dev", "A", "1", &as_alice);
+    repo.set("production/api", "S", "s");
+    assert_eq!(repo.value("dev", "A", &as_alice).stdout, "1");
+    assert_eq!(repo.value("production/api", "S", &[]).stdout, "s");
+
+    let check = repo.run(&["check"]);
+    assert!(check.ok(), "{}", check.stderr);
+    assert!(check.stderr.contains("legacy X25519"), "{}", check.stderr);
+
+    let strict = repo.run(&["check", "--strict"]);
+    assert!(!strict.ok());
+    assert!(strict.stderr.contains("legacy X25519"), "{}", strict.stderr);
+
+    let recipients = repo.run(&["recipients", "dev"]).stdout;
+    assert!(
+        recipients.contains("(level dev, legacy x25519)")
+            && recipients.contains("(person alice, legacy x25519)"),
+        "{recipients}"
+    );
+    let people = repo.run(&["people"]).stdout;
+    assert!(people.contains("(legacy x25519)"), "{people}");
+
+    std::fs::write(
+        repo.path("secrets/config.toml"),
+        format!("require_pq = true\n{config}"),
+    )
+    .unwrap();
+    let forced = repo.run(&["check"]);
+    assert!(!forced.ok());
+    assert!(
+        forced.stderr.contains("require_pq = true"),
+        "{}",
+        forced.stderr
+    );
+}
+
+#[test]
+fn upgrades_personal_key_to_pq_without_breaking_other_repos() {
+    if !has_sops() {
+        return;
+    }
+    let alice = legacy_key();
+    let repo_a = Repo::new();
+    let repo_b = Repo::new();
+    std::fs::write(repo_a.path("secrets/config.toml"), people_config(&alice)).unwrap();
+    std::fs::write(repo_b.path("secrets/config.toml"), people_config(&alice)).unwrap();
+
+    let alice_file = repo_a._tmp.path().join("alice-personal-key.txt");
+    std::fs::write(&alice_file, format!("# alice\n{}\n", alice.private)).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&alice_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let as_alice = [
+        ("KEYKO_KEY_FILE", alice_file.to_str().unwrap()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    repo_a.set_as("dev", "A", "secret_a", &as_alice);
+    repo_b.set_as("dev", "B", "secret_b", &as_alice);
+    let enc_line = |text: &str, name: &str| {
+        text.lines()
+            .find(|l| l.starts_with(&format!("{name}=ENC[")))
+            .unwrap()
+            .to_string()
+    };
+    let a_before = enc_line(&repo_a.read("secrets/dev.env"), "A");
+
+    // Agents cannot upgrade personal keys.
+    let agent = [as_alice[0], as_alice[1], ("CLAUDECODE", "1")];
+    let denied = repo_a.run_env(&["keygen", "--upgrade"], "", &agent);
+    assert!(!denied.ok());
+    assert!(
+        denied
+            .stderr
+            .contains("agents cannot upgrade personal keys"),
+        "{}",
+        denied.stderr
+    );
+
+    // Upgrade in repo_a: adds a PQ key above the legacy key and migrates repo_a.
+    let upgraded_a = repo_a.run_env(&["keygen", "--upgrade"], "", &as_alice);
+    assert!(upgraded_a.ok(), "{}", upgraded_a.stderr);
+    assert_eq!(
+        std::fs::metadata(&alice_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let key_lines: Vec<String> = std::fs::read_to_string(&alice_file)
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("AGE-SECRET-KEY-"))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(key_lines.len(), 2, "{key_lines:?}");
+    assert!(key_lines[0].starts_with("AGE-SECRET-KEY-PQ-1"));
+    assert_eq!(key_lines[1], alice.private);
+    let pq_pub = keyko_core::public_key_of(&key_lines[0]).unwrap();
+
+    let cfg_a = repo_a.read("secrets/config.toml");
+    assert!(cfg_a.contains(&pq_pub), "{cfg_a}");
+    assert!(!cfg_a.contains(&alice.public), "{cfg_a}");
+    assert_ne!(a_before, enc_line(&repo_a.read("secrets/dev.env"), "A"));
+    assert_eq!(repo_a.value("dev", "A", &as_alice).stdout, "secret_a");
+    assert!(repo_a.run(&["check", "--strict"]).ok());
+    assert!(
+        !repo_a
+            .run_env(
+                &["run", "dev", "--", "true"],
+                "",
+                &[("SOPS_AGE_KEY", alice.private.as_str())],
+            )
+            .ok()
+    );
+
+    // Unmigrated repo_b still opens with the same key file.
+    assert_eq!(repo_b.value("dev", "B", &as_alice).stdout, "secret_b");
+
+    // Upgrade in repo_b reuses the same PQ key without appending another key.
+    let upgraded_b = repo_b.run_env(&["keygen", "--upgrade"], "", &as_alice);
+    assert!(upgraded_b.ok(), "{}", upgraded_b.stderr);
+    let key_lines_after: Vec<String> = std::fs::read_to_string(&alice_file)
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("AGE-SECRET-KEY-"))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(key_lines_after, key_lines);
+    assert!(repo_b.read("secrets/config.toml").contains(&pq_pub));
+    assert_eq!(repo_b.value("dev", "B", &as_alice).stdout, "secret_b");
+    assert!(repo_b.run(&["check", "--strict"]).ok());
+
+    // Running again in repo_b reports that it already uses a PQ key.
+    let again = repo_b.run_env(&["keygen", "--upgrade"], "", &as_alice);
+    assert!(again.ok(), "{}", again.stderr);
+    assert!(
+        again.stdout.contains("already uses a post-quantum key"),
+        "{}",
+        again.stdout
+    );
+}
+
+#[test]
+fn rekey_rotates_data_keys_with_flag_and_when_leaving_legacy_keys() {
+    if !has_sops() {
+        return;
+    }
+    let enc_line = |text: &str, name: &str| {
+        text.lines()
+            .find(|l| l.starts_with(&format!("{name}=ENC[")))
+            .unwrap()
+            .to_string()
+    };
+
+    // Explicit --rotate generates a fresh data key even when recipients did not change.
+    let repo = Repo::new();
+    repo.set("dev", "A", "1");
+    let initial_enc = enc_line(&repo.read("secrets/dev.env"), "A");
+    assert!(repo.run(&["rekey"]).ok());
+    assert_eq!(initial_enc, enc_line(&repo.read("secrets/dev.env"), "A"));
+    let rotated = repo.run(&["rekey", "--rotate"]);
+    assert!(rotated.ok(), "{}", rotated.stderr);
+    assert_ne!(initial_enc, enc_line(&repo.read("secrets/dev.env"), "A"));
+    assert_eq!(repo.value("dev", "A", &[]).stdout, "1");
+
+    // Replacing a legacy key with a PQ key rotates data keys automatically on plain `rekey`.
+    let repo = Repo::new();
+    let old_legacy = legacy_key();
+    repo.held
+        .lock()
+        .unwrap()
+        .insert("dev".into(), old_legacy.private.clone());
+    let pq_dev = repo.levels["dev"].public.clone();
+    let cfg = repo.read("secrets/config.toml");
+    std::fs::write(
+        repo.path("secrets/config.toml"),
+        cfg.replace(&pq_dev, &old_legacy.public),
+    )
+    .unwrap();
+    repo.set("dev", "A", "1");
+    let before_enc = enc_line(&repo.read("secrets/dev.env"), "A");
+
+    // Migrate config to PQ and keep both keys on the server during rekey.
+    std::fs::write(repo.path("secrets/config.toml"), &cfg).unwrap();
+    repo.held.lock().unwrap().insert(
+        "dev".into(),
+        format!("{},{}", repo.levels["dev"].private, old_legacy.private),
+    );
+    let r = repo.run(&["rekey"]);
+    assert!(r.ok(), "{}", r.stderr);
+    assert!(r.stderr.contains("rotated data keys for"), "{}", r.stderr);
+    assert_ne!(before_enc, enc_line(&repo.read("secrets/dev.env"), "A"));
+    assert!(repo.run(&["check", "--strict"]).ok());
+    assert_eq!(repo.value("dev", "A", &[]).stdout, "1");
+    assert!(
+        !repo
+            .run_env(
+                &["run", "dev", "--", "true"],
+                "",
+                &[("SOPS_AGE_KEY", old_legacy.private.as_str())],
+            )
+            .ok()
     );
 }

@@ -10,6 +10,7 @@ use crate::keys::KeyEnv;
 use crate::{Result, fail};
 
 pub const SOPS_VERSION: &str = "3.13.3";
+pub const MIN_SOPS_VERSION: (u32, u32, u32) = (3, 12, 0);
 
 /// SHA-256 of each pinned sops release binary.
 const SOPS_SUMS: [(&str, &str); 4] = [
@@ -39,12 +40,21 @@ pub struct Sops {
 }
 
 impl Sops {
-    /// `KEYKO_SOPS`, else `sops` on PATH, else the pinned release cached in `<root>/.cache/`.
+    /// `KEYKO_SOPS`, else `sops` on PATH (if >= 3.12), else the pinned release cached in `<root>/.cache/`.
     pub fn locate(root: &Path, config: PathBuf) -> Result<Sops> {
         let bin = match std::env::var_os("KEYKO_SOPS") {
             Some(bin) => PathBuf::from(bin),
             None => match which("sops") {
-                Some(bin) => bin,
+                Some(bin) if sops_version(&bin).is_some_and(|v| v >= MIN_SOPS_VERSION) => bin,
+                Some(bin) => {
+                    eprintln!(
+                        "keyko: {} is older than sops {}.{} (needed for post-quantum age keys); using sops {SOPS_VERSION}",
+                        bin.display(),
+                        MIN_SOPS_VERSION.0,
+                        MIN_SOPS_VERSION.1
+                    );
+                    download(root)?
+                }
                 None => download(root)?,
             },
         };
@@ -240,4 +250,56 @@ fn download(root: &Path) -> Result<PathBuf> {
         .and_then(|_| std::fs::rename(&tmp, &bin))
         .map_err(|e| format!("cannot install {}: {e}", bin.display()))?;
     Ok(bin)
+}
+
+fn parse_sops_version(output: &str) -> Option<(u32, u32, u32)> {
+    let token = output.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        let first = words.next()?;
+        if first == "sops" { words.next() } else { None }
+    })?;
+    let base = token.split('-').next()?;
+    let mut parts = base.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn sops_version(bin: &Path) -> Option<(u32, u32, u32)> {
+    let out = Command::new(bin)
+        .args(["--version", "--disable-version-check"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_sops_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sops_versions() {
+        assert_eq!(parse_sops_version("sops 3.13.3\n"), Some((3, 13, 3)));
+        assert_eq!(
+            parse_sops_version("sops 3.11.0 (latest)\n"),
+            Some((3, 11, 0))
+        );
+        assert_eq!(parse_sops_version("sops 3.12.0-rc.1\n"), Some((3, 12, 0)));
+        assert_eq!(parse_sops_version("nope"), None);
+        assert_eq!(parse_sops_version("sops 3.13"), None);
+
+        assert!(parse_sops_version("sops 3.13.3").unwrap() >= MIN_SOPS_VERSION);
+        assert!(parse_sops_version("sops 3.12.0-rc.1").unwrap() >= MIN_SOPS_VERSION);
+        assert!(parse_sops_version("sops 3.11.0").unwrap() < MIN_SOPS_VERSION);
+    }
 }

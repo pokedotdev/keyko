@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use keyko_core::{glob_match, glob_to_regex, is_public_key, valid_name};
+use keyko_core::{glob_match, glob_to_regex, is_pq_public_key, is_public_key, valid_name};
 use serde::Deserialize;
 
 use crate::{Result, fail};
@@ -20,6 +20,9 @@ pub const SOPS_FILE: &str = ".sops.yaml";
 pub struct Config {
     /// The project's name on the key server.
     pub project: String,
+    /// Require post-quantum hybrid age keys (`age1pq1...`) for all recipients.
+    #[serde(default)]
+    pub require_pq: bool,
     /// The key server, e.g. `https://keyko.example.ts.net`. Without one, people use the
     /// break-glass key file.
     #[serde(default)]
@@ -218,7 +221,50 @@ impl Config {
         if !self.auto.contains("{env}") || !self.auto.ends_with(".env") {
             return fail(at("auto must contain {env} and end with .env".into()));
         }
+        if self.require_pq
+            && let Some((label, _)) = self.legacy_keys().into_iter().next()
+        {
+            if let Some(level) = label.strip_prefix("level ") {
+                return fail(at(format!(
+                    "{label} uses a legacy X25519 key, and require_pq = true; migrate it with: keyko rotate-level {level}"
+                )));
+            }
+            if label.starts_with("person ") {
+                return fail(at(format!(
+                    "{label} uses a legacy X25519 key, and require_pq = true; upgrade with: keyko keygen --upgrade"
+                )));
+            }
+            return fail(at(format!(
+                "{label} uses a legacy X25519 key, and require_pq = true"
+            )));
+        }
         Ok(())
+    }
+
+    /// Classical X25519 public keys configured in `secrets/config.toml`, as `(label, key)`.
+    pub fn legacy_keys(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (name, key) in &self.levels {
+            if !key.is_empty() && !is_pq_public_key(key) {
+                out.push((format!("level {name}"), key.clone()));
+            }
+        }
+        for (name, person) in &self.people {
+            if !is_pq_public_key(&person.key) {
+                out.push((format!("person {name}"), person.key.clone()));
+            }
+        }
+        for (name, key) in &self.machines {
+            if !is_pq_public_key(key) {
+                out.push((format!("machine {name}"), key.clone()));
+            }
+        }
+        for key in &self.break_glass {
+            if !is_pq_public_key(key) {
+                out.push(("break-glass".into(), key.clone()));
+            }
+        }
+        out
     }
 
     /// The rule a path under secrets/ falls under.
@@ -742,5 +788,41 @@ level = "production"
             k[0]
         );
         assert!(Config::parse(&good).is_ok());
+    }
+
+    #[test]
+    #[allow(deprecated)] // Generates legacy X25519 keys to test require_pq validation.
+    fn require_pq_rejects_legacy_keys() {
+        let pq = keyko_core::generate_key().1;
+        let legacy = age::x25519::Identity::generate().to_public().to_string();
+
+        let permissive = format!(
+            "project = \"a\"\nbreak_glass = [\"{legacy}\"]\n[levels]\ndev = \"{legacy}\"\n[people]\nal = {{ key = \"{legacy}\", levels = [\"dev\"] }}\n[machines]\nci = \"{legacy}\"\n[[files]]\npath = \"*\"\nlevel = \"dev\"\n"
+        );
+        let parsed = Config::parse(&permissive).unwrap();
+        assert_eq!(parsed.legacy_keys().len(), 4);
+
+        for strict in [
+            format!(
+                "project = \"a\"\nrequire_pq = true\n[levels]\ndev = \"{legacy}\"\n[[files]]\npath = \"*\"\nlevel = \"dev\"\n"
+            ),
+            format!(
+                "project = \"a\"\nrequire_pq = true\n[people]\nal = {{ key = \"{legacy}\", levels = [\"dev\"] }}\n[[files]]\npath = \"*\"\nlevel = \"dev\"\n"
+            ),
+            format!(
+                "project = \"a\"\nrequire_pq = true\n[levels]\ndev = \"{pq}\"\n[machines]\nci = \"{legacy}\"\n[[files]]\npath = \"*\"\nlevel = \"dev\"\n"
+            ),
+            format!(
+                "project = \"a\"\nrequire_pq = true\nbreak_glass = [\"{legacy}\"]\n[levels]\ndev = \"{pq}\"\n[[files]]\npath = \"*\"\nlevel = \"dev\"\n"
+            ),
+        ] {
+            let err = Config::parse(&strict).unwrap_err();
+            assert!(err.contains("require_pq = true"), "{err}");
+        }
+
+        let strict_ok = format!(
+            "project = \"a\"\nrequire_pq = true\nbreak_glass = [\"{pq}\"]\n[levels]\ndev = \"{pq}\"\n[[files]]\npath = \"*\"\nlevel = \"dev\"\n"
+        );
+        assert!(Config::parse(&strict_ok).unwrap().legacy_keys().is_empty());
     }
 }

@@ -71,6 +71,9 @@ enum Cmd {
     },
     /// The people who open files with their own key: list, add, remove.
     People {
+        /// Print full public keys instead of shortening post-quantum keys.
+        #[arg(long)]
+        full: bool,
         #[command(subcommand)]
         cmd: Option<PeopleCmd>,
     },
@@ -109,11 +112,23 @@ enum Cmd {
         /// Also compare key names with Dokploy.
         #[arg(long)]
         remote: bool,
+        /// Fail when any legacy X25519 key is configured or present in a file.
+        #[arg(long)]
+        strict: bool,
     },
     /// The age public keys that can open each file.
-    Recipients { target: Option<String> },
+    Recipients {
+        target: Option<String>,
+        /// Print full public keys instead of shortening post-quantum keys.
+        #[arg(long)]
+        full: bool,
+    },
     /// Regenerate secrets/.sops.yaml and re-encrypt every file for its recipients.
-    Rekey,
+    Rekey {
+        /// Also rotate each file's AES-256-GCM data key.
+        #[arg(long)]
+        rotate: bool,
+    },
     /// Rekey without a removed key, with new data keys, and list what it could read.
     Revoke { public_key: String },
     /// Re-sign a file after resolving a git conflict by hand.
@@ -148,6 +163,9 @@ enum Cmd {
         deploy: bool,
         #[arg(long)]
         yes: bool,
+        /// Upgrade your personal key to post-quantum hybrid (keeping any legacy key below it).
+        #[arg(long, conflicts_with_all = ["level", "out", "deploy", "yes"])]
+        upgrade: bool,
     },
     /// Replace a level's key: new key pair, files re-encrypted with new data keys.
     RotateLevel {
@@ -168,7 +186,11 @@ enum Cmd {
 #[derive(Subcommand)]
 enum PeopleCmd {
     /// Each person, their levels and key (the default).
-    List,
+    List {
+        /// Print full public keys instead of shortening post-quantum keys.
+        #[arg(long)]
+        full: bool,
+    },
     /// Add someone, give them more levels, or replace their key; re-encrypts their files.
     Add {
         name: String,
