@@ -2178,6 +2178,7 @@ fn rekey_rotates_data_keys_with_flag_and_when_leaving_legacy_keys() {
     let r = repo.run(&["rekey"]);
     assert!(r.ok(), "{}", r.stderr);
     assert!(r.stderr.contains("rotated data keys for"), "{}", r.stderr);
+    assert!(!before_enc.is_empty());
     assert_ne!(before_enc, enc_line(&repo.read("secrets/dev.env"), "A"));
     assert!(repo.run(&["check", "--strict"]).ok());
     assert_eq!(repo.value("dev", "A", &[]).stdout, "1");
@@ -2190,4 +2191,93 @@ fn rekey_rotates_data_keys_with_flag_and_when_leaving_legacy_keys() {
             )
             .ok()
     );
+}
+
+#[test]
+fn require_pq_blocks_check_and_writes_while_allowing_migration() {
+    if !has_sops() {
+        return;
+    }
+    let alice = legacy_key();
+    let bob = legacy_key();
+    let repo = Repo::new();
+    std::fs::write(repo.path("secrets/config.toml"), people_config(&alice)).unwrap();
+    let alice_file = key_file(&repo, "alice", &alice);
+    let as_alice = [
+        ("KEYKO_KEY_FILE", alice_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    repo.set_as("dev", "A", "1", &as_alice);
+
+    // Enable require_pq = true while Alice still has a legacy key.
+    let cfg = repo.read("secrets/config.toml");
+    std::fs::write(
+        repo.path("secrets/config.toml"),
+        format!("require_pq = true\n{cfg}"),
+    )
+    .unwrap();
+
+    let check = repo.run(&["check"]);
+    assert!(!check.ok());
+    assert!(
+        check.stderr.contains("require_pq = true"),
+        "{}",
+        check.stderr
+    );
+
+    let set = repo.run_env(&["set", "dev", "B"], "2", &as_alice);
+    assert!(!set.ok());
+    assert!(set.stderr.contains("require_pq = true"), "{}", set.stderr);
+
+    let add_bob = repo.run_env(
+        &["people", "add", "bob", &bob.public, "--levels", "dev"],
+        "",
+        &as_alice,
+    );
+    assert!(!add_bob.ok());
+    assert!(
+        add_bob.stderr.contains("require_pq = true"),
+        "{}",
+        add_bob.stderr
+    );
+
+    // Migration via keygen --upgrade still succeeds and leaves check passing.
+    let upgrade = repo.run_env(&["keygen", "--upgrade"], "", &as_alice);
+    assert!(upgrade.ok(), "{}", upgrade.stderr);
+    assert!(repo.run(&["check"]).ok());
+    assert_eq!(repo.value("dev", "A", &as_alice).stdout, "1");
+
+    // Same for level keys: require_pq = true still allows rotate-level to migrate a legacy level.
+    let level_repo = Repo::new();
+    let legacy_dev = legacy_key();
+    level_repo
+        .held
+        .lock()
+        .unwrap()
+        .insert("dev".into(), legacy_dev.private.clone());
+    let pq_dev = level_repo.levels["dev"].public.clone();
+    let cfg = level_repo.read("secrets/config.toml");
+    std::fs::write(
+        level_repo.path("secrets/config.toml"),
+        cfg.replace(&pq_dev, &legacy_dev.public),
+    )
+    .unwrap();
+    level_repo.set("dev", "X", "x");
+    let cfg = level_repo.read("secrets/config.toml");
+    std::fs::write(
+        level_repo.path("secrets/config.toml"),
+        format!("require_pq = true\n{cfg}"),
+    )
+    .unwrap();
+    assert!(!level_repo.run(&["check"]).ok());
+    let out = level_repo.path("new-dev.txt");
+    let rot = level_repo.run(&[
+        "rotate-level",
+        "dev",
+        "--yes",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert!(rot.ok(), "{}", rot.stderr);
+    assert!(level_repo.run(&["check"]).ok());
 }

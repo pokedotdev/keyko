@@ -583,7 +583,7 @@ branch = "*"
 env = "preview"
 "#
     );
-    Config::parse(&text)?;
+    Config::parse(&text)?.validate_pq()?;
     let dir = root.join("secrets");
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     write(&dir.join(crate::config::CONFIG_FILE), &text)?;
@@ -725,6 +725,17 @@ impl Ctx {
         if !dotenv::valid_var(name) || name.starts_with("sops_") {
             return fail(format!("invalid name: {name}"));
         }
+        if self.config().require_pq {
+            let rel = self.project.rel(file);
+            for (recipient, label) in self.config().recipients_for(&rel)? {
+                if !is_pq_public_key(&recipient) {
+                    return fail(format!(
+                        "cannot write {} while require_pq = true because {label} uses a legacy X25519 key",
+                        self.project.show(file)
+                    ));
+                }
+            }
+        }
         let sops = self.sops()?;
         if file.is_file() {
             let key = self.key_for(keys, file)?;
@@ -818,9 +829,14 @@ impl Ctx {
                     }
                 }
             }
+            let reason = if self.config().require_pq {
+                " (require_pq = true)"
+            } else {
+                ""
+            };
             for key in have.iter().filter(|k| !is_pq_public_key(k)) {
                 let msg = format!(
-                    "{show} is encrypted for a legacy X25519 key ({}); migrate to post-quantum keys and run keyko rekey --rotate",
+                    "{show} is encrypted for a legacy X25519 key ({}){reason}; migrate to post-quantum keys and run keyko rekey --rotate",
                     short_public_key(key)
                 );
                 if enforce_pq {
@@ -830,9 +846,14 @@ impl Ctx {
                 }
             }
         }
+        let reason = if self.config().require_pq {
+            " (require_pq = true)"
+        } else {
+            ""
+        };
         for (label, _) in self.config().legacy_keys() {
             let msg = format!(
-                "{label} in secrets/config.toml uses a legacy X25519 key; migrate to post-quantum keys"
+                "{label} in secrets/config.toml uses a legacy X25519 key{reason}; migrate to post-quantum keys"
             );
             if enforce_pq {
                 problem(msg);
@@ -1789,6 +1810,11 @@ impl Ctx {
             (None, Some(key)) => key.to_string(),
             (Some(person), key) => key.unwrap_or(&person.key).to_string(),
         };
+        if self.config().require_pq && !is_pq_public_key(&key) {
+            return fail(format!(
+                "{name} cannot use a legacy X25519 key while require_pq = true; upgrade with: keyko keygen --upgrade"
+            ));
+        }
         let mut new_levels = old.as_ref().map(|p| p.levels.clone()).unwrap_or_default();
         let wanted = if old.is_none() && levels.is_empty() {
             if !all.contains(keyko_core::AGENT_LEVEL) {

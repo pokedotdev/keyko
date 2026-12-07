@@ -221,9 +221,15 @@ impl Config {
         if !self.auto.contains("{env}") || !self.auto.ends_with(".env") {
             return fail(at("auto must contain {env} and end with .env".into()));
         }
+        Ok(())
+    }
+
+    /// Ensures no legacy X25519 keys remain when `require_pq = true`.
+    pub fn validate_pq(&self) -> Result<()> {
         if self.require_pq
             && let Some((label, _)) = self.legacy_keys().into_iter().next()
         {
+            let at = |what: String| format!("secrets/{CONFIG_FILE}: {what}");
             if let Some(level) = label.strip_prefix("level ") {
                 return fail(at(format!(
                     "{label} uses a legacy X25519 key, and require_pq = true; migrate it with: keyko rotate-level {level}"
@@ -816,13 +822,16 @@ level = "production"
                 "project = \"a\"\nrequire_pq = true\nbreak_glass = [\"{legacy}\"]\n[levels]\ndev = \"{pq}\"\n[[files]]\npath = \"*\"\nlevel = \"dev\"\n"
             ),
         ] {
-            let err = Config::parse(&strict).unwrap_err();
+            let parsed = Config::parse(&strict).unwrap();
+            let err = parsed.validate_pq().unwrap_err();
             assert!(err.contains("require_pq = true"), "{err}");
         }
 
         let strict_ok = format!(
             "project = \"a\"\nrequire_pq = true\nbreak_glass = [\"{pq}\"]\n[levels]\ndev = \"{pq}\"\n[[files]]\npath = \"*\"\nlevel = \"dev\"\n"
         );
-        assert!(Config::parse(&strict_ok).unwrap().legacy_keys().is_empty());
+        let ok = Config::parse(&strict_ok).unwrap();
+        assert!(ok.legacy_keys().is_empty());
+        assert!(ok.validate_pq().is_ok());
     }
 }
