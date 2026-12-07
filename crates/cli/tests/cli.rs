@@ -2281,3 +2281,34 @@ fn require_pq_blocks_check_and_writes_while_allowing_migration() {
     assert!(rot.ok(), "{}", rot.stderr);
     assert!(level_repo.run(&["check"]).ok());
 }
+
+#[test]
+fn warns_when_private_key_file_is_too_permissive() {
+    if !has_sops() {
+        return;
+    }
+    let alice = key();
+    let repo = Repo::new();
+    std::fs::write(repo.path("secrets/config.toml"), people_config(&alice)).unwrap();
+    let alice_file = key_file(&repo, "alice", &alice);
+    let as_alice = [
+        ("KEYKO_KEY_FILE", alice_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    repo.set_as("dev", "A", "1", &as_alice);
+
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&alice_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let permissive = repo.run_env(&["run", "dev", "--", "true"], "", &as_alice);
+    assert!(permissive.ok(), "{}", permissive.stderr);
+    assert!(
+        permissive.stderr.contains("permissions 0644") && permissive.stderr.contains("chmod 600"),
+        "{}",
+        permissive.stderr
+    );
+
+    std::fs::set_permissions(&alice_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let strict = repo.run_env(&["run", "dev", "--", "true"], "", &as_alice);
+    assert!(strict.ok(), "{}", strict.stderr);
+    assert!(!strict.stderr.contains("permissions"), "{}", strict.stderr);
+}

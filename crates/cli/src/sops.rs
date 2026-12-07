@@ -35,8 +35,21 @@ const SOPS_SUMS: [(&str, &str); 4] = [
 pub struct Sops {
     bin: PathBuf,
     config: PathBuf,
-    /// An empty directory sops gets as its config home, so it reads no key but the ones chosen.
-    empty_home: PathBuf,
+    /// An empty private directory sops gets as its config home, so it reads no key but the ones chosen.
+    empty_home: tempfile::TempDir,
+}
+
+fn make_empty_home() -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("keyko-empty-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .tempdir()
+        .map_err(|e| format!("cannot create temporary directory: {e}"))
 }
 
 impl Sops {
@@ -58,11 +71,10 @@ impl Sops {
                 None => download(root)?,
             },
         };
-        let empty_home = std::env::temp_dir().join(format!("keyko-empty-{}", std::process::id()));
         Ok(Sops {
             bin,
             config,
-            empty_home,
+            empty_home: make_empty_home()?,
         })
     }
 
@@ -72,7 +84,7 @@ impl Sops {
         // sops would also read keys.txt under the user's config directory; point it elsewhere so
         // it uses exactly the identity keyko picked.
         let isolate = |cmd: &mut Command| {
-            cmd.env("XDG_CONFIG_HOME", &self.empty_home)
+            cmd.env("XDG_CONFIG_HOME", self.empty_home.path())
                 .env_remove("SOPS_AGE_KEY_CMD")
                 .env_remove("SOPS_AGE_SSH_PRIVATE_KEY_FILE");
         };
@@ -159,12 +171,6 @@ impl Sops {
     }
 }
 
-impl Drop for Sops {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.empty_home);
-    }
-}
-
 pub fn path_str(path: &Path) -> Result<String> {
     path.to_str()
         .map(str::to_string)
@@ -209,6 +215,29 @@ fn platform() -> Result<&'static str> {
     })
 }
 
+/// Verifies an existing cached `sops` binary against its pinned SHA-256.
+fn verify_cached_bin(bin: &Path, expected_sha256: &str) -> Result<bool> {
+    let meta = match std::fs::symlink_metadata(bin) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return fail(format!("cannot inspect {}: {e}", bin.display())),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return fail(format!(
+            "{} is not a regular file; remove it and retry",
+            bin.display()
+        ));
+    }
+    let bytes = std::fs::read(bin).map_err(|e| format!("cannot read {}: {e}", bin.display()))?;
+    if hex::encode(Sha256::digest(&bytes)) != expected_sha256 {
+        return fail(format!(
+            "cached {} does not match its pinned checksum; remove it and retry",
+            bin.display()
+        ));
+    }
+    Ok(true)
+}
+
 /// Downloads the pinned sops release into `<root>/.cache/` and checks its SHA-256.
 fn download(root: &Path) -> Result<PathBuf> {
     let platform = platform()?;
@@ -219,7 +248,7 @@ fn download(root: &Path) -> Result<PathBuf> {
         .expect("pinned");
     let dir = root.join(".cache");
     let bin = dir.join(format!("sops-{SOPS_VERSION}"));
-    if bin.is_file() {
+    if verify_cached_bin(&bin, sum)? {
         return Ok(bin);
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -243,12 +272,18 @@ fn download(root: &Path) -> Result<PathBuf> {
     if hex::encode(Sha256::digest(&body)) != sum {
         return fail("the downloaded sops does not match its pinned checksum");
     }
-    let tmp = dir.join(format!("sops-{SOPS_VERSION}.download"));
-    std::fs::write(&tmp, &body).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".sops-{SOPS_VERSION}."))
+        .tempfile_in(&dir)
+        .map_err(|e| format!("cannot create temporary file in {}: {e}", dir.display()))?;
+    tmp.write_all(&body)
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|e| format!("cannot write {}: {e}", tmp.path().display()))?;
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-        .and_then(|_| std::fs::rename(&tmp, &bin))
-        .map_err(|e| format!("cannot install {}: {e}", bin.display()))?;
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("cannot set permissions on {}: {e}", tmp.path().display()))?;
+    tmp.persist(&bin)
+        .map_err(|e| format!("cannot install {}: {}", bin.display(), e.error))?;
     Ok(bin)
 }
 
@@ -301,5 +336,36 @@ mod tests {
         assert!(parse_sops_version("sops 3.13.3").unwrap() >= MIN_SOPS_VERSION);
         assert!(parse_sops_version("sops 3.12.0-rc.1").unwrap() >= MIN_SOPS_VERSION);
         assert!(parse_sops_version("sops 3.11.0").unwrap() < MIN_SOPS_VERSION);
+    }
+
+    #[test]
+    fn verifies_cached_binary_and_rejects_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("sops-test");
+        assert!(!verify_cached_bin(&bin, "abc").unwrap());
+
+        let bytes = b"fake sops binary";
+        std::fs::write(&bin, bytes).unwrap();
+        let sum = hex::encode(Sha256::digest(bytes));
+        assert!(verify_cached_bin(&bin, &sum).unwrap());
+
+        let err = verify_cached_bin(&bin, &"0".repeat(64)).unwrap_err();
+        assert!(err.contains("pinned checksum"), "{err}");
+
+        let link = dir.path().join("sops-link");
+        std::os::unix::fs::symlink(&bin, &link).unwrap();
+        let err = verify_cached_bin(&link, &sum).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn empty_home_is_private_and_cleaned_up() {
+        let dir = make_empty_home().unwrap();
+        let path = dir.path().to_path_buf();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        drop(dir);
+        assert!(!path.exists());
     }
 }

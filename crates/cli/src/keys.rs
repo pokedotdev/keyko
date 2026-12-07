@@ -71,9 +71,37 @@ pub struct KeyFile {
     pub public: Vec<String>,
 }
 
+fn check_private_key_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Mutex, OnceLock};
+        static WARNED: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 == 0 {
+            return;
+        }
+        let set = WARNED.get_or_init(|| Mutex::new(BTreeSet::new()));
+        if let Ok(mut guard) = set.lock()
+            && guard.insert(path.to_path_buf())
+        {
+            warn(&format!(
+                "{} has permissions {:04o}; private keys should be 0600 (run: chmod 600 {})",
+                path.display(),
+                mode,
+                shell_quote(&path.display().to_string())
+            ));
+        }
+    }
+}
+
 impl KeyFile {
     /// None when the file is missing or holds no valid key.
     pub fn read(path: &Path) -> Option<KeyFile> {
+        check_private_key_permissions(path);
         let text = std::fs::read_to_string(path).ok()?;
         let mut private = Vec::new();
         let mut public = Vec::new();
