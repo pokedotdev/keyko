@@ -12,7 +12,7 @@
 #   npm login && npm/bootstrap.sh
 set -euo pipefail
 
-names=(@pokedotdev/keyko-linux-x64 @pokedotdev/keyko-linux-arm64 @pokedotdev/keyko-darwin-x64 @pokedotdev/keyko-darwin-arm64 keyko)
+names=(@pokedotdev/keyko-linux-x64 @pokedotdev/keyko-linux-arm64 @pokedotdev/keyko-darwin-x64 @pokedotdev/keyko-darwin-arm64 @pokedotdev/keyko)
 work="$(mktemp -d)"
 trap 'rm -r "$work"' EXIT
 
@@ -32,7 +32,7 @@ for name in "${names[@]}"; do
 {
   "name": "$name",
   "version": "0.0.0",
-  "description": "Placeholder that reserves the name for keyko; install keyko 0.4.0 or later",
+  "description": "Placeholder that reserves the name for keyko; install @pokedotdev/keyko 0.4.1 or later",
   "homepage": "https://github.com/pokedotdev/keyko",
   "license": "MIT",
   "repository": {

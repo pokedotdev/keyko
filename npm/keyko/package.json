@@ -1,5 +1,5 @@
 {
-  "name": "keyko",
+  "name": "@pokedotdev/keyko",
   "version": "0.0.0",
   "description": "Encrypted secrets in git with SOPS + age, shared with your team",
   "keywords": ["secrets", "sops", "age", "git", "tailscale", "dotenv"],

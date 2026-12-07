@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Assembles the npm packages for one release: `keyko` (the launcher) and one
+// Assembles the npm packages for one release: `@pokedotdev/keyko` (the launcher) and one
 // `@pokedotdev/keyko-<platform>` package per release binary. Run from the repository root:
 //
 //   node npm/build.mjs --version 0.1.0 --dist dist --out npm-dist
@@ -54,7 +54,7 @@ for (const p of PLATFORMS) {
   const pkg = {
     name: `@pokedotdev/keyko-${p.name}`,
     version,
-    description: `The keyko binary for ${p.os} ${p.cpu}; install the keyko package instead`,
+    description: `The keyko binary for ${p.os} ${p.cpu}; install @pokedotdev/keyko instead`,
     homepage: template.homepage,
     license: template.license,
     repository: repository("npm"),
@@ -64,7 +64,7 @@ for (const p of PLATFORMS) {
     preferUnplugged: true,
   };
   writeFileSync(join(dir, "package.json"), `${JSON.stringify(pkg, null, 2)}\n`);
-  writeFileSync(join(dir, "README.md"), `# ${pkg.name}\n\n${pkg.description}: https://www.npmjs.com/package/keyko\n`);
+  writeFileSync(join(dir, "README.md"), `# ${pkg.name}\n\n${pkg.description}: https://www.npmjs.com/package/@pokedotdev/keyko\n`);
   copyFileSync(join(here, "../LICENSE"), join(dir, "LICENSE"));
   built.push(pkg.name);
 }
@@ -82,4 +82,4 @@ writeFileSync(join(main, "package.json"), `${JSON.stringify(pkg, null, 2)}\n`);
 
 // Publish order: platforms first, so the launcher never points at a version that is not there.
 writeFileSync(join(out, "order.txt"), `${[...PLATFORMS.filter((p) => built.includes(`@pokedotdev/keyko-${p.name}`)).map((p) => p.name), "keyko"].join("\n")}\n`);
-console.log(`built ${[...built, "keyko"].join(", ")} ${version} in ${out}`);
+console.log(`built ${[...built, template.name].join(", ")} ${version} in ${out}`);

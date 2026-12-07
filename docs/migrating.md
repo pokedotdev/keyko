@@ -13,7 +13,7 @@ keyko was called tierkey up to 0.3. The files under `secrets/` are unchanged, an
 
 Then:
 
-1. Install keyko (`cargo binstall keyko`, `npm i -D keyko`, or the release binaries) and replace `tierkey` with `keyko` in scripts, CI and docs.
+1. Install keyko (`cargo binstall keyko`, `npm i -D @pokedotdev/keyko`, or the release binaries) and replace `tierkey` with `keyko` in scripts, CI and docs.
 2. Run `keyko check`. The header of `secrets/.sops.yaml` still names tierkey until the next command that writes it (`set`, `rekey`, ...); commit it then.
 
 ## To personal keys
