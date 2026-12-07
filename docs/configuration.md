@@ -7,27 +7,28 @@ keyko looks for `secrets/config.toml` in the current directory or above it. `key
 ```toml
 # secrets/config.toml
 project = "myapp"                          # the project's name on the key server
-server = "https://keyko.example.ts.net"  # the key server; KEYKO_SERVER overrides it
+require_pq = true                          # require post-quantum hybrid age1pq1... keys (set by `keyko init`)
+server = "https://keyko.example.ts.net"    # the key server; KEYKO_SERVER overrides it
 auto = "{env}/pages.env"                   # what `run auto` opens (the default)
 
 # Maintainers' break-glass public keys: they open every file. The private keys stay offline.
-break_glass = ["age1..."]
+break_glass = ["age1pq1..."]
 
 # Levels with a shared key. Public keys here, private keys on the key server.
 [levels]
-dev = "age1..."
-preview = "age1..."
-production = "age1..."
+dev = "age1pq1..."
+preview = "age1pq1..."
+production = "age1pq1..."
 
 # People who open files with their own key, by level. `keyko people add` writes these lines.
 [people]
-alice = { key = "age1...", levels = ["dev", "ops"] }
-bob = { key = "age1...", levels = ["dev"] }
+alice = { key = "age1pq1...", levels = ["dev", "ops"] }
+bob = { key = "age1pq1...", levels = ["dev"] }
 
 # Machines that hold their own private key (SOPS_AGE_KEY): CI, build platforms.
 [machines]
-ci = "age1..."
-pages-preview = "age1..."
+ci = "age1pq1..."
+pages-preview = "age1pq1..."
 
 # Which level each file under secrets/ belongs to. The first matching glob wins; `*` matches
 # slashes too, as in bash's [[ == ]].
@@ -65,6 +66,8 @@ env = "preview"
 ```
 
 `project` is required, and so is `[levels]` or `[people]` (or both). A project without a key server leaves out `server` and `[levels]`; one without per-person keys leaves out `[people]`.
+
+New keys use hybrid post-quantum `age` (`ML-KEM-768 + X25519`, `age1pq1...`). Legacy X25519 keys (`age1...`) remain accepted for backwards compatibility unless `require_pq = true` is set (which `keyko init` sets by default when your personal key is post-quantum). See [Migrating](migrating.md#to-post-quantum-keys).
 
 ## Levels
 

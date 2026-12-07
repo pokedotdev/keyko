@@ -4,8 +4,8 @@ Each person keeps one age key for every project, and `[people]` in `secrets/conf
 
 ```toml
 [people]
-alice = { key = "age1...", levels = ["dev", "preview", "production"] }
-bob = { key = "age1...", levels = ["dev"] }
+alice = { key = "age1pq1...", levels = ["dev", "preview", "production"] }
+bob = { key = "age1pq1...", levels = ["dev"] }
 ```
 
 ## Compared with a key server
@@ -50,8 +50,8 @@ Both commands refuse when `secrets/` has uncommitted changes, since they commit 
 ### With their public key
 
 ```bash
-keyko join                                   # they: press Enter at the code; prints the command below
-keyko people add bob age1... --levels dev    # a maintainer: adds bob, re-encrypts dev files
+keyko join                                      # they: press Enter at the code; prints the command below
+keyko people add bob age1pq1... --levels dev    # a maintainer: adds bob, re-encrypts dev files
 ```
 
 `join` prints a ready-to-run `people add` line that holds only their public key, so it is safe to send over chat. Without `--levels`, someone new gets `dev`. The maintainer commits and pushes `secrets/`; the newcomer runs `git pull`, then `keyko whoami` to see their levels.
@@ -59,7 +59,7 @@ keyko people add bob age1... --levels dev    # a maintainer: adds bob, re-encryp
 ## Changing access
 
 ```bash
-keyko people                                 # who has what
+keyko people [--full]                        # who has what (--full prints complete keys)
 keyko people add bob --levels production     # more levels
 keyko people remove bob --levels production  # take a level away
 keyko people remove bob                      # take everything away

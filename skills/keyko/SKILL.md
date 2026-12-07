@@ -61,7 +61,7 @@ You cannot open or change existing files of `preview`, `production` or other lev
    keyko sync production/api --dry-run            # if the project pushes it to Dokploy
    ```
 
-`edit`, `keygen --level`, `rotate-level` and `people add`/`remove` are refused for agents. Leave `rekey`, `revoke`, `sync`, `pair` and `init` to a person as well.
+`edit`, `keygen --level`, `keygen --upgrade`, `rotate-level` and `people add`/`remove` are refused for agents. Leave `rekey`, `revoke`, `sync`, `pair` and `init` to a person as well.
 
 ## Getting dev access
 

@@ -1,6 +1,6 @@
 # keyko
 
-Encrypted secrets in git with [SOPS](https://github.com/getsops/sops) + [age](https://age-encryption.org), shared with your team.
+Encrypted secrets in git with [SOPS](https://github.com/getsops/sops) + [age](https://age-encryption.org) (hybrid post-quantum `ML-KEM-768 + X25519`, `age1pq1...`), shared with your team.
 
 ```bash
 keyko set dev DATABASE_URL     # prompted, hidden; encrypted into secrets/dev.env
@@ -22,7 +22,7 @@ Machine keys (CI, Cloudflare Pages) and maintainers' break-glass keys can open f
 
 ## Install
 
-keyko calls the `sops` binary (3.9 or later). Where `sops` is not on `PATH`, keyko downloads the pinned release (3.13.3) into `<project>/.cache/` and checks its SHA-256, so build machines need nothing else.
+keyko calls the `sops` binary (3.12 or later, required for post-quantum age keys). Where `sops` is not on `PATH` or is older than 3.12, keyko downloads the pinned release (3.13.3) into `<project>/.cache/` and checks its SHA-256, so build machines need nothing else.
 
 **npm**, for JavaScript projects and for build platforms that run `npm`/`pnpm install` (Cloudflare Pages, Netlify, Vercel):
 
@@ -71,7 +71,7 @@ keyko people invite bob     # you: adds bob to dev, commits and pushes, prints a
 keyko join                  # they, in their clone: paste the code; their own key replaces it
 ```
 
-Or, with nothing secret sent: they run `keyko join` and send you the `keyko people add bob age1...` line it prints; you run it, commit and push.
+Or, with nothing secret sent: they run `keyko join` and send you the `keyko people add bob age1pq1...` line it prints; you run it, commit and push.
 
 They `git pull`, and `keyko whoami` shows their levels. Later:
 

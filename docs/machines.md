@@ -33,4 +33,4 @@ scripts/install-keyko.sh 0.4.1 <sha256> .cache/keyko && .cache/keyko run auto --
 
 ## Checking in CI
 
-`check` needs no key, so CI can run `keyko check` on every change to `secrets/`.
+`check` needs no key, so CI can run `keyko check` (or `keyko check --strict` to fail if any legacy X25519 key remains) on every change to `secrets/`.

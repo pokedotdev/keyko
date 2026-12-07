@@ -18,9 +18,9 @@ A `<target>` names a `.env` file under `secrets/`: `dev`, `production/api`, `aut
 
 | Command | What it does |
 | --- | --- |
-| `check [--remote]` | Every file encrypted, for exactly its recipients; `.sops.yaml` current; no stray files; every environment mapped. Needs no key, so CI runs it. `--remote` also compares key names with Dokploy (if configured). |
-| `recipients [target]` | The public keys that can open each file, labelled from the config. |
-| `rekey` | Regenerates `.sops.yaml` and re-encrypts every file for its recipients. |
+| `check [--remote] [--strict]` | Every file encrypted, for exactly its recipients; `.sops.yaml` current; no stray files; every environment mapped. Needs no key, so CI runs it. `--strict` fails if any legacy X25519 key remains (even without `require_pq = true`). `--remote` also compares key names with Dokploy (if configured). |
+| `recipients [target] [--full]` | The public keys that can open each file, labelled from the config (shortened by default; `--full` prints complete keys). |
+| `rekey [--rotate]` | Regenerates `.sops.yaml` and re-encrypts every file for its recipients. `--rotate` also generates fresh AES-256-GCM data keys for every file (done automatically when migrating off a legacy X25519 key). |
 | `merge-fix <target>` | Re-signs a file after a hand-resolved git conflict. |
 
 ## People
@@ -29,7 +29,7 @@ A `<target>` names a `.env` file under `secrets/`: `dev`, `production/api`, `aut
 | --- | --- |
 | `init [--name NAME] [--project P]` | Starts a project: `secrets/config.toml` with you in `[people]`, holding `dev`, `preview` and `production`. Creates your key if you have none. |
 | `join [NAME] [--no-push]` | Asks for an invite code (Enter if you have none). With one: pulls if the invite is not there yet, replaces the invite's key with yours (creating yours if needed), re-encrypts your files with new data keys, then commits `secrets/` and pushes it (`--no-push`: commit only). Without one: creates your key if you have none, and prints the `people add` command a maintainer runs to add you. |
-| `people` | Each person, their public key and levels. |
+| `people [--full]` | Each person, their public key and levels (`--full` prints complete keys). |
 | `people add NAME [KEY] [--levels L,...]` | Adds someone (level `dev` unless told otherwise), gives them more levels, or replaces their key; re-encrypts the files they can now open. |
 | `people invite NAME [--levels L,...] [--any-level] [--no-push]` | Adds someone new under a key made for them, re-encrypts their files, commits `secrets/` and pushes it (`--no-push`: commit only), and prints a one-time code for `keyko join`. Level `dev` unless told otherwise; other levels need `--any-level`. Refuses when `secrets/` has uncommitted changes. |
 | `people remove NAME [--levels L,...]` | Removes someone, or only some of their levels: their files get new data keys and lose their key, and it lists the values to rotate. |
@@ -43,6 +43,7 @@ See [People](people.md).
 | --- | --- |
 | `keygen [--out FILE]` | Creates a break-glass key (default `.age/key.txt` in the main checkout, shared by worktrees). |
 | `keygen --level L [--out FILE] [--deploy] [--yes]` | Creates level `L`: its public key goes into the config, its private key to `--out FILE`, or to the key server's Dokploy service when `[dokploy.key_server]` is set. |
+| `keygen --upgrade` | Upgrades your personal key file to post-quantum hybrid (`AGE-SECRET-KEY-PQ-1...`), keeping any legacy X25519 key below it so unmigrated projects keep opening, and upgrades your key in the current project. |
 | `rotate-level L [--out FILE] [--deploy] [--yes]` | Replaces level `L`'s key: saves the new private key first, then re-encrypts every file of the level with new data keys, and lists the values the level could read. |
 | `revoke <age-pubkey>` | After you remove a key from the config: rekeys, gives the files it could open new data keys, and lists the values to rotate. |
 
