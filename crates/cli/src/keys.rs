@@ -13,7 +13,7 @@ use keyko_core::{
     AGENT_LEVEL, AccessResponse, KeysResponse, decrypt_passphrase, is_encrypted_key_file,
     is_pq_public_key, is_public_key, public_key_of,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::Project;
 use crate::{Result, fail, warn};
@@ -47,6 +47,8 @@ pub struct Keys<'a> {
     fetched: RefCell<BTreeMap<String, Zeroizing<String>>>,
     /// Passphrase-unlocked key files cached for this invocation so prompts happen at most once.
     unlocked: RefCell<BTreeMap<PathBuf, Vec<Zeroizing<String>>>>,
+    /// Cached result of resolving the caller's own keys for this invocation.
+    mine_cache: RefCell<Option<Result<Mine>>>,
 }
 
 pub fn is_agent() -> bool {
@@ -184,10 +186,15 @@ fn check_private_key_permissions(path: &Path) {
 }
 
 impl KeyFile {
-    /// None when the file is missing or holds no valid key.
-    pub fn read(path: &Path) -> Option<KeyFile> {
+    /// Reads and parses a key file, propagating passphrase decryption errors when no `.pub`
+    /// sidecar is present. Returns `Ok(None)` when missing or holding no valid age keys.
+    pub fn try_read(path: &Path) -> Result<Option<KeyFile>> {
         check_private_key_permissions(path);
-        let text = Zeroizing::new(std::fs::read_to_string(path).ok()?);
+        let text = match std::fs::read_to_string(path) {
+            Ok(s) => Zeroizing::new(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return fail(format!("cannot read {}: {e}", path.display())),
+        };
         if is_encrypted_key_file(&text) {
             let public: Vec<String> = std::fs::read_to_string(pub_sidecar(path))
                 .ok()
@@ -200,30 +207,34 @@ impl KeyFile {
                 })
                 .unwrap_or_default();
             if !public.is_empty() {
-                return Some(KeyFile {
+                return Ok(Some(KeyFile {
                     path: path.to_path_buf(),
                     private: None,
                     public,
-                });
+                }));
             }
             if is_agent() {
-                return None;
+                return fail(format!(
+                    "your key file {} is passphrase-protected; agents cannot unlock it — ask the user to run it: {}",
+                    path.display(),
+                    this_command()
+                ));
             }
-            let pass = read_passphrase(&format!("Passphrase for {}: ", path.display())).ok()?;
-            let plain = decrypt_passphrase(&text, &pass).ok()?;
+            let pass = read_passphrase(&format!("Passphrase for {}: ", path.display()))?;
+            let plain = decrypt_passphrase(&text, &pass)?;
             let (private, public) = parse_key_pairs(&plain);
-            return (!private.is_empty()).then(|| KeyFile {
+            return Ok((!private.is_empty()).then(|| KeyFile {
                 path: path.to_path_buf(),
                 private: Some(private),
                 public,
-            });
+            }));
         }
         let (private, public) = parse_key_pairs(&text);
-        (!private.is_empty()).then(|| KeyFile {
+        Ok((!private.is_empty()).then(|| KeyFile {
             path: path.to_path_buf(),
             private: Some(private),
             public,
-        })
+        }))
     }
 
     pub fn private_keys(&self) -> Result<Vec<Zeroizing<String>>> {
@@ -262,6 +273,7 @@ impl KeyFile {
 }
 
 /// The keys of the person running keyko, as this project sees them.
+#[derive(Clone)]
 pub struct Mine {
     /// Key files to hand to sops: your own, and `.age/key.txt` when it is a person's key.
     pub files: Vec<KeyFile>,
@@ -304,6 +316,8 @@ pub fn shell_quote(arg: &str) -> String {
 pub fn suggested_name() -> String {
     let git = Command::new("git")
         .args(["config", "user.name"])
+        .env_remove("KEYKO_PASSPHRASE")
+        .env_remove("TIERKEY_PASSPHRASE")
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -342,6 +356,7 @@ impl<'a> Keys<'a> {
             agent: is_agent(),
             fetched: RefCell::new(BTreeMap::new()),
             unlocked: RefCell::new(BTreeMap::new()),
+            mine_cache: RefCell::new(None),
         }
     }
 
@@ -376,6 +391,8 @@ impl<'a> Keys<'a> {
             .arg("-C")
             .arg(&self.project.root)
             .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .env_remove("KEYKO_PASSPHRASE")
+            .env_remove("TIERKEY_PASSPHRASE")
             .output()
             .ok()
             .filter(|o| o.status.success())
@@ -388,9 +405,26 @@ impl<'a> Keys<'a> {
         base.join(".age").join("key.txt")
     }
 
+    pub fn try_mine(&self) -> Result<Mine> {
+        if let Some(cached) = self.mine_cache.borrow().as_ref() {
+            return cached.clone();
+        }
+        let res = self.compute_mine();
+        *self.mine_cache.borrow_mut() = Some(res.clone());
+        res
+    }
+
     /// Your key file, and `.age/key.txt` when the config lists its key under `[people]` (as in
     /// projects that kept one key per person there).
     pub fn mine(&self) -> Mine {
+        self.try_mine().unwrap_or_else(|_| Mine {
+            files: Vec::new(),
+            person: None,
+            blocked_break_glass: false,
+        })
+    }
+
+    fn compute_mine(&self) -> Result<Mine> {
         let config = &self.project.config;
         let is_break_glass = |f: &KeyFile| f.public.iter().any(|k| config.break_glass.contains(k));
         let person_in = |f: &KeyFile| {
@@ -403,7 +437,7 @@ impl<'a> Keys<'a> {
             person: None,
             blocked_break_glass: false,
         };
-        if let Some(file) = KeyFile::read(&personal_key_file()) {
+        if let Some(file) = KeyFile::try_read(&personal_key_file())? {
             if self.agent && is_break_glass(&file) {
                 mine.blocked_break_glass = true;
             } else {
@@ -412,14 +446,14 @@ impl<'a> Keys<'a> {
             }
         }
         if mine.person.is_none()
-            && let Some(file) = KeyFile::read(&self.break_glass_file())
+            && let Some(file) = KeyFile::try_read(&self.break_glass_file())?
             && !is_break_glass(&file)
             && let Some(person) = person_in(&file)
         {
             mine.person = Some(person);
             mine.files.push(file);
         }
-        mine
+        Ok(mine)
     }
 
     /// An identity for sops that opens files of every level in `levels`.
@@ -452,7 +486,7 @@ impl<'a> Keys<'a> {
             ));
         }
         let config = &self.project.config;
-        let mine = self.mine();
+        let mine = self.try_mine()?;
         let person = mine
             .person
             .as_ref()
@@ -531,7 +565,7 @@ impl<'a> Keys<'a> {
                     ids.extend(self.unlock_file(f)?);
                 }
             }
-            match KeyFile::read(&break_glass) {
+            match KeyFile::try_read(&break_glass)? {
                 Some(file) => ids.extend(self.unlock_file(&file)?),
                 None => warn(&format!("cannot read a key from {}", break_glass.display())),
             }
@@ -589,10 +623,13 @@ impl<'a> Keys<'a> {
             let body: KeysResponse = get_json(server, &url)?;
             for level in &missing {
                 let Some(keys) = body.keys.get(*level) else {
+                    let login = body.login.clone();
+                    for mut v in body.keys.into_values() {
+                        v.zeroize();
+                    }
                     return fail(format!(
-                        "the key server does not give {} level {level} of {project}; ask a \
+                        "the key server does not give {login} level {level} of {project}; ask a \
                          maintainer to add you to the group that grants it",
-                        body.login
                     ));
                 };
                 let want = &self.project.config.levels[*level];
@@ -608,6 +645,9 @@ impl<'a> Keys<'a> {
                 self.fetched
                     .borrow_mut()
                     .insert(level.to_string(), Zeroizing::new(keys.clone()));
+            }
+            for mut v in body.keys.into_values() {
+                v.zeroize();
             }
         }
         let fetched = self.fetched.borrow();
@@ -631,13 +671,15 @@ impl<'a> Keys<'a> {
 }
 
 fn get_json<T: serde::de::DeserializeOwned>(server: &str, url: &str) -> Result<T> {
-    let mut response = crate::http::agent().get(url).call().map_err(|e| {
+    let mut response = crate::http::agent_for(server).get(url).call().map_err(|e| {
         format!("cannot reach the key server at {server} ({e}); are you on the tailnet? (tailscale status)")
     })?;
-    let body = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("cannot read the key server's answer: {e}"))?;
+    let body = Zeroizing::new(
+        response
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("cannot read the key server's answer: {e}"))?,
+    );
     if response.status() != 200 {
         return fail(format!(
             "the key server refused ({}): {}",

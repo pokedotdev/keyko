@@ -180,6 +180,8 @@ fn current_branch(root: &Path) -> Result<String> {
             .arg("-C")
             .arg(root)
             .args(args)
+            .env_remove("KEYKO_PASSPHRASE")
+            .env_remove("TIERKEY_PASSPHRASE")
             .stderr(std::process::Stdio::null())
             .output();
         if let Ok(out) = out
@@ -279,7 +281,7 @@ fn person_name(name: Option<String>) -> Result<String> {
 /// Your key file, created on first use. True when it was just created.
 fn ensure_personal_key() -> Result<(KeyFile, bool)> {
     let path = personal_key_file();
-    if let Some(file) = KeyFile::read(&path) {
+    if let Some(file) = KeyFile::try_read(&path)? {
         return Ok((file, false));
     }
     if path.exists() {
@@ -304,33 +306,42 @@ fn ensure_personal_key() -> Result<(KeyFile, bool)> {
         "created your key {}; it is the only copy, so back it up, and never share or commit it",
         path.display()
     ));
-    let file = KeyFile::read(&path).ok_or_else(|| format!("cannot read {}", path.display()))?;
+    let file =
+        KeyFile::try_read(&path)?.ok_or_else(|| format!("cannot read {}", path.display()))?;
     Ok((file, true))
 }
 
-/// Rewrites a private key file atomically with mode 0600.
+/// Rewrites a private key file atomically with mode 0600, refusing symlinks.
 fn write_private_replace(file: &Path, content: &str) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(meta) = std::fs::symlink_metadata(file)
+        && meta.file_type().is_symlink()
+    {
+        return fail(format!(
+            "{} is a symlink; refusing to overwrite",
+            file.display()
+        ));
+    }
     let parent = file
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let tmp = parent.join(format!(".keyko-upgrade-{}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
-    if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot write {}: {e}", tmp.display()));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".keyko-key-")
+        .tempfile_in(parent)
+        .map_err(|e| format!("cannot create temporary file in {}: {e}", parent.display()))?;
+    tmp.write_all(content.as_bytes())
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|e| format!("cannot write {}: {e}", tmp.path().display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("cannot set permissions on {}: {e}", tmp.path().display()))?;
     }
-    drop(f);
-    if let Err(e) = std::fs::rename(&tmp, file) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot update {}: {e}", file.display()));
+    tmp.persist(file)
+        .map_err(|e| format!("cannot update {}: {}", file.display(), e.error))?;
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
     Ok(())
 }
@@ -348,7 +359,7 @@ fn keygen_upgrade(cwd: &Path) -> Result<()> {
     if !path.exists() {
         ensure_personal_key()?;
     } else {
-        let raw_text = read(&path)?;
+        let raw_text = zeroize::Zeroizing::new(read(&path)?);
         if is_encrypted_key_file(&raw_text) {
             let pass = read_passphrase(&format!("Passphrase for {}: ", path.display()))?;
             let plain = decrypt_passphrase(&raw_text, &pass)?;
@@ -362,12 +373,13 @@ fn keygen_upgrade(cwd: &Path) -> Result<()> {
             if !pubs.iter().any(|k| is_pq_public_key(k)) {
                 let (pq_priv, pq_pub) = generate_key();
                 let updated = zeroize::Zeroizing::new(format!(
-                    "# keyko personal key (post-quantum)\n# public key: {pq_pub}\n{pq_priv}\n\n{}",
+                    "# keyko personal key (post-quantum)\n# public key: {pq_pub}\n{}\n\n{}",
+                    pq_priv.as_str(),
                     plain.as_str()
                 ));
                 let armored = encrypt_passphrase(&updated, &pass)?;
                 write_private_replace(&path, &armored)?;
-                privs.insert(0, zeroize::Zeroizing::new(pq_priv));
+                privs.insert(0, pq_priv);
                 pubs.insert(0, pq_pub);
                 write(&pub_sidecar(&path), &format!("{}\n", pubs.join("\n")))?;
                 info(&format!(
@@ -384,7 +396,7 @@ fn keygen_upgrade(cwd: &Path) -> Result<()> {
             );
             pre_unlocked = Some(KeyEnv::Keys(joined));
         } else {
-            let Some(file) = KeyFile::read(&path) else {
+            let Some(file) = KeyFile::try_read(&path)? else {
                 return fail(format!(
                     "{} holds no age key; move it away, then run: keyko keygen --upgrade",
                     path.display()
@@ -392,9 +404,11 @@ fn keygen_upgrade(cwd: &Path) -> Result<()> {
             };
             if !file.has_pq() {
                 let (pq_priv, pq_pub) = generate_key();
-                let updated = format!(
-                    "# keyko personal key (post-quantum)\n# public key: {pq_pub}\n{pq_priv}\n\n{raw_text}"
-                );
+                let updated = zeroize::Zeroizing::new(format!(
+                    "# keyko personal key (post-quantum)\n# public key: {pq_pub}\n{}\n\n{}",
+                    pq_priv.as_str(),
+                    raw_text.as_str()
+                ));
                 write_private_replace(&path, &updated)?;
                 info(&format!(
                     "added a post-quantum key to {} above your legacy key so unmigrated projects keep opening",
@@ -403,7 +417,8 @@ fn keygen_upgrade(cwd: &Path) -> Result<()> {
             }
         }
     }
-    let file = KeyFile::read(&path).ok_or_else(|| format!("cannot read {}", path.display()))?;
+    let file =
+        KeyFile::try_read(&path)?.ok_or_else(|| format!("cannot read {}", path.display()))?;
     let pq_pub = file
         .preferred_public()
         .ok_or_else(|| format!("{} holds no age key", path.display()))?
@@ -571,19 +586,21 @@ fn join(cwd: &Path, name: Option<String>, no_push: bool) -> Result<()> {
 }
 
 /// An invite code: asked for (hidden) on a terminal, else read from stdin. None when empty.
-fn read_invite_code() -> Result<Option<String>> {
+fn read_invite_code() -> Result<Option<zeroize::Zeroizing<String>>> {
     let code = if std::io::stdin().is_terminal() {
-        rpassword::prompt_password("Invite code (hidden; press Enter if you have none): ")
-            .map_err(|e| format!("cannot read the code: {e}"))?
+        zeroize::Zeroizing::new(
+            rpassword::prompt_password("Invite code (hidden; press Enter if you have none): ")
+                .map_err(|e| format!("cannot read the code: {e}"))?,
+        )
     } else {
-        let mut code = String::new();
+        let mut code = zeroize::Zeroizing::new(String::new());
         std::io::stdin()
             .read_to_string(&mut code)
             .map_err(|e| format!("cannot read stdin: {e}"))?;
         code
     };
-    let code = code.trim();
-    Ok((!code.is_empty()).then(|| code.to_string()))
+    let trimmed = code.trim();
+    Ok((!trimmed.is_empty()).then(|| zeroize::Zeroizing::new(trimmed.to_string())))
 }
 
 /// The invited person whose invite key is `public`.
@@ -639,14 +656,17 @@ fn accept_invite(project: Project, code: &str, no_push: bool) -> Result<()> {
         );
     }
     let ctx = Ctx { project };
+    let mut keys_for_join = vec![private];
+    keys_for_join.extend(file.private_keys()?);
+    let combined = zeroize::Zeroizing::new(
+        keys_for_join
+            .iter()
+            .map(|k| k.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
     let added = ctx
-        .add_person(
-            &name,
-            Some(&mine),
-            &[],
-            None,
-            Some(KeyEnv::Keys(zeroize::Zeroizing::new(private))),
-        )?
+        .add_person(&name, Some(&mine), &[], None, Some(KeyEnv::Keys(combined)))?
         .ok_or_else(|| "nothing changed".to_string())?;
     let shared = match &git {
         Some(git) => git.commit(&format!("secrets: {name} joins"), !no_push),
@@ -677,6 +697,8 @@ fn init(cwd: &Path, name: Option<String>, project: Option<String>) -> Result<()>
         .arg("-C")
         .arg(cwd)
         .args(["rev-parse", "--show-toplevel"])
+        .env_remove("KEYKO_PASSPHRASE")
+        .env_remove("TIERKEY_PASSPHRASE")
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -846,7 +868,10 @@ impl Ctx {
     fn run(&self, target: &str, optional: bool, cmd: &[String]) -> Result<()> {
         let file = self.resolve(target)?;
         let mut command = Command::new(&cmd[0]);
-        command.args(&cmd[1..]);
+        command
+            .args(&cmd[1..])
+            .env_remove("KEYKO_PASSPHRASE")
+            .env_remove("TIERKEY_PASSPHRASE");
         if !file.is_file() {
             if !optional {
                 return fail(format!(
@@ -871,21 +896,38 @@ impl Ctx {
         fail(format!("cannot run {}: {err}", cmd[0]))
     }
 
-    fn set_value(&self, keys: &Keys, file: &Path, name: &str, value: &str) -> Result<()> {
-        if !dotenv::valid_var(name) || name.starts_with("sops_") {
-            return fail(format!("invalid name: {name}"));
+    fn ensure_file_pq(&self, file: &Path) -> Result<()> {
+        if !self.config().require_pq {
+            return Ok(());
         }
-        if self.config().require_pq {
-            let rel = self.project.rel(file);
-            for (recipient, label) in self.config().recipients_for(&rel)? {
+        let rel = self.project.rel(file);
+        for (recipient, label) in self.config().recipients_for(&rel)? {
+            if !is_pq_public_key(&recipient) {
+                return fail(format!(
+                    "cannot write {} while require_pq = true because {label} uses a legacy X25519 key",
+                    self.project.show(file)
+                ));
+            }
+        }
+        if file.is_file() {
+            for recipient in dotenv::recipients(&read(file)?) {
                 if !is_pq_public_key(&recipient) {
                     return fail(format!(
-                        "cannot write {} while require_pq = true because {label} uses a legacy X25519 key",
-                        self.project.show(file)
+                        "cannot write {} while require_pq = true because it is still encrypted for a legacy X25519 key ({}); run keyko rekey --rotate first",
+                        self.project.show(file),
+                        short_public_key(&recipient)
                     ));
                 }
             }
         }
+        Ok(())
+    }
+
+    fn set_value(&self, keys: &Keys, file: &Path, name: &str, value: &str) -> Result<()> {
+        if !dotenv::valid_var(name) || name.starts_with("sops_") {
+            return fail(format!("invalid name: {name}"));
+        }
+        self.ensure_file_pq(file)?;
         let sops = self.sops()?;
         if file.is_file() {
             let key = self.key_for(keys, file)?;
@@ -910,7 +952,8 @@ impl Ctx {
             }
             // Encrypting needs only public keys.
             let key = keys.for_levels(&BTreeSet::new())?;
-            let out = sops.encrypt(&key, file, format!("{name}={value}\n").as_bytes())?;
+            let plain = zeroize::Zeroizing::new(format!("{name}={value}\n"));
+            let out = sops.encrypt(&key, file, plain.as_bytes())?;
             write(file, &one_newline(&String::from_utf8_lossy(&out)))?;
         }
         info(&format!("set {name} in {}", self.project.show(file)));
@@ -922,6 +965,7 @@ impl Ctx {
         if !dotenv::valid_var(name) {
             return fail(format!("invalid name: {name}"));
         }
+        self.ensure_file_pq(&file)?;
         let keys = Keys::new(&self.project);
         let key = self.key_for(&keys, &file)?;
         self.sops()?.output(
@@ -941,6 +985,7 @@ impl Ctx {
             ));
         }
         let file = self.existing(target)?;
+        self.ensure_file_pq(&file)?;
         let keys = Keys::new(&self.project);
         let key = self.key_for(&keys, &file)?;
         self.sops()?.interactive(&key, &["edit", &path_str(&file)?])
@@ -995,6 +1040,7 @@ impl Ctx {
         let Some(url) = url.or_else(|| settings.and_then(|d| d.url)) else {
             return fail("set DOKPLOY_URL or [dokploy] url in secrets/config.toml");
         };
+        crate::http::validate_https_url(&url, "Dokploy")?;
         Ok(Dokploy::new(&url, key))
     }
 
@@ -1253,8 +1299,8 @@ impl Ctx {
             }
             migrating
         };
-        self.rotate_data_keys(&to_rotate, &key)?;
         self.update_keys(&files, &key)?;
+        self.rotate_data_keys(&to_rotate, &key)?;
         if to_rotate.is_empty() {
             info(&format!("rekeyed {} files", files.len()));
         } else {
@@ -1369,7 +1415,7 @@ impl Ctx {
         let comment = format!("# keyko break-glass key\n# public key: {public}");
         if passphrase {
             let pass = read_new_passphrase(&format!("Passphrase for {}: ", file.display()))?;
-            let plain = zeroize::Zeroizing::new(format!("{comment}\n{private}\n"));
+            let plain = zeroize::Zeroizing::new(format!("{comment}\n{}\n", private.as_str()));
             let armored = encrypt_passphrase(&plain, &pass)?;
             write_private_new(&file, &armored)?;
             write(&pub_sidecar(&file), &format!("{public}\n"))?;
@@ -1424,17 +1470,18 @@ impl Ctx {
         };
         let dokploy = self.dokploy(keys)?;
         let app = dokploy.app(server.kind, &server.id)?;
-        let env = app.env();
+        let env = zeroize::Zeroizing::new(app.env());
         // Older keys may still sit under the name from before the rename, TIERKEY_KEY__...
         let old_var = var.replacen("KEYKO_", "TIERKEY_", 1);
         let older = dotenv::get_var(&env, &var)
             .filter(|v| !v.is_empty())
             .or_else(|| dotenv::get_var(&env, &old_var).filter(|v| !v.is_empty()));
-        let value = match older {
+        let value = zeroize::Zeroizing::new(match older {
             Some(old) => format!("{private},{old}"),
             None => private.to_string(),
-        };
-        dokploy.save_env(&app, &dotenv::set_var(&env, &var, &value))?;
+        });
+        let updated_env = zeroize::Zeroizing::new(dotenv::set_var(&env, &var, &value));
+        dokploy.save_env(&app, &updated_env)?;
         info(&format!(
             "saved the key of {project}/{level} to Dokploy {} as {var}",
             app.name()
@@ -1609,7 +1656,7 @@ impl Ctx {
 
     fn whoami(&self) -> Result<()> {
         let keys = Keys::new(&self.project);
-        let mine = keys.mine();
+        let mine = keys.try_mine()?;
         match (&mine.person, mine.public()) {
             (Some((name, _)), _) => println!(
                 "person: {name} (levels: {})",
@@ -1875,7 +1922,7 @@ impl Ctx {
             "Send {name} this one-time code privately:\n\n  {}\n\n\
              In their clone of the repository they run keyko join and paste it; that pushes their own key \
              in its place. Until then the code opens levels {}. To cancel: keyko people remove {name}",
-            invite_code(&private),
+            invite_code(&private).as_str(),
             levels.join(", ")
         );
         Ok(())
@@ -1993,8 +2040,8 @@ impl Ctx {
                 })?,
         };
         let updated = self.save_config(&text)?;
-        updated.rotate_data_keys(&rotate, &key_env)?;
         updated.update_keys(&stale, &key_env)?;
+        updated.rotate_data_keys(&rotate, &key_env)?;
         let what = match (&old, &replaced) {
             (None, _) => format!("added {name} with levels {}", new_levels.join(", ")),
             (Some(_), Some(_)) => format!("replaced {name}'s key"),
@@ -2087,8 +2134,8 @@ impl Ctx {
             })?
         };
         let updated = self.save_config(&text)?;
-        updated.rotate_data_keys(&affected, &key_env)?;
         updated.update_keys(&affected, &key_env)?;
+        updated.rotate_data_keys(&affected, &key_env)?;
         info(&format!(
             "{}; re-encrypted {} files with new data keys. Commit and push secrets/",
             if kept.is_empty() {
@@ -2137,21 +2184,21 @@ const INVITE_PREFIX: &str = "KEYKO-INVITE-";
 const AGE_PREFIX: &str = "AGE-SECRET-KEY-";
 
 /// The code `people invite` prints: the invite's private key, renamed so it reads as one.
-fn invite_code(private: &str) -> String {
-    format!(
+fn invite_code(private: &str) -> zeroize::Zeroizing<String> {
+    zeroize::Zeroizing::new(format!(
         "{INVITE_PREFIX}{}",
         private.strip_prefix(AGE_PREFIX).unwrap_or(private)
-    )
+    ))
 }
 
 /// The private key in an invite code, and its public key.
-fn parse_invite_code(code: &str) -> Option<(String, String)> {
-    let code = code.trim().to_ascii_uppercase();
+fn parse_invite_code(code: &str) -> Option<(zeroize::Zeroizing<String>, String)> {
+    let code = zeroize::Zeroizing::new(code.trim().to_ascii_uppercase());
     // TIERKEY-INVITE-: codes printed before the rename.
     let rest = code
         .strip_prefix(INVITE_PREFIX)
         .or_else(|| code.strip_prefix("TIERKEY-INVITE-"))?;
-    let private = format!("{AGE_PREFIX}{rest}");
+    let private = zeroize::Zeroizing::new(format!("{AGE_PREFIX}{rest}"));
     let public = keyko_core::public_key_of(&private)?;
     Some((private, public))
 }
@@ -2206,6 +2253,8 @@ impl Git {
             .arg("-C")
             .arg(&self.root)
             .args(args)
+            .env_remove("KEYKO_PASSPHRASE")
+            .env_remove("TIERKEY_PASSPHRASE")
             .stdin(std::process::Stdio::null())
             .output()
             .map_err(|e| format!("cannot run git: {e}"))?;

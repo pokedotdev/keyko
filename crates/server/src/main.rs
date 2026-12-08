@@ -20,7 +20,7 @@ use keyko_core::{
     parse_key_env_var, public_key_of, short_public_key, valid_name,
 };
 use serde::Deserialize;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const LOGIN_HEADER: &str = "tailscale-user-login";
 const CAPS_HEADER: &str = "tailscale-app-capabilities";
@@ -114,6 +114,7 @@ impl Server {
     ) -> Result<Server, String> {
         let mut keys: BTreeMap<String, BTreeMap<String, Zeroizing<String>>> = BTreeMap::new();
         for (var, value) in vars {
+            let value = Zeroizing::new(value);
             let Some((project, level)) = parse_key_env_var(&var) else {
                 if var.starts_with("KEYKO_KEY_") {
                     return Err(format!("{var} is not KEYKO_KEY__<PROJECT>__<LEVEL>"));
@@ -427,12 +428,21 @@ async fn keys(
         .filter(|(l, _)| given.contains(*l))
         .map(|(l, k)| (l.clone(), k.as_str().to_string()))
         .collect();
-    Json(KeysResponse {
+    let mut resp = KeysResponse {
         project,
         login,
         keys,
-    })
-    .into_response()
+    };
+    let body = Zeroizing::new(serde_json::to_vec(&resp).unwrap_or_default());
+    for mut v in std::mem::take(&mut resp.keys).into_values() {
+        v.zeroize();
+    }
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body.to_vec(),
+    )
+        .into_response()
 }
 
 fn join(set: &BTreeSet<String>) -> String {
@@ -543,10 +553,10 @@ mod tests {
         let vars = vec![
             (
                 "KEYKO_KEY__MYAPP__DEV".to_string(),
-                format!("{dev}, {old_dev}"),
+                format!("{}, {}", dev.as_str(), old_dev.as_str()),
             ),
-            ("KEYKO_KEY__MYAPP__PRODUCTION".to_string(), prod.clone()),
-            ("KEYKO_KEY__OTHER__DEV".to_string(), other),
+            ("KEYKO_KEY__MYAPP__PRODUCTION".to_string(), prod.to_string()),
+            ("KEYKO_KEY__OTHER__DEV".to_string(), other.to_string()),
             ("PATH".to_string(), "/bin".to_string()),
         ];
         let users = BTreeMap::from([(
@@ -558,9 +568,9 @@ mod tests {
             .router();
         Fixture {
             router,
-            dev,
-            old_dev,
-            prod,
+            dev: dev.to_string(),
+            old_dev: old_dev.to_string(),
+            prod: prod.to_string(),
         }
     }
 
@@ -614,7 +624,7 @@ mod tests {
     #[tokio::test]
     async fn reads_grants_of_the_capability_from_before_the_rename() {
         let (dev, _) = keyko_core::generate_key();
-        let vars = || vec![("KEYKO_KEY__MYAPP__DEV".to_string(), dev.clone())].into_iter();
+        let vars = || vec![("KEYKO_KEY__MYAPP__DEV".to_string(), dev.to_string())].into_iter();
         let caps = format!(r#"{{"{OLD_CAPABILITY}":[{{"projects":{{"myapp":["dev"]}}}}]}}"#);
         let h = [("Tailscale-App-Capabilities", caps.as_str())];
         let default = Server::from_env(vars(), DEFAULT_CAPABILITY.into(), BTreeMap::new());
@@ -701,7 +711,7 @@ mod tests {
         let vars = vec![
             (
                 "KEYKO_KEY__MYAPP__DEV".to_string(),
-                format!("{pq_priv}, {legacy_priv}"),
+                format!("{}, {legacy_priv}", pq_priv.as_str()),
             ),
             ("KEYKO_KEY__MYAPP__LEGACY".to_string(), legacy_priv.clone()),
         ];
@@ -715,7 +725,10 @@ mod tests {
             .router();
         let (status, body) = call(&router, "/v1/keys/myapp?levels=dev,legacy", &h).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["keys"]["dev"], format!("{pq_priv},{legacy_priv}"));
+        assert_eq!(
+            body["keys"]["dev"],
+            format!("{},{legacy_priv}", pq_priv.as_str())
+        );
         assert_eq!(body["keys"]["legacy"], legacy_priv);
     }
 
@@ -747,7 +760,7 @@ mod tests {
         assert_eq!(parsed["project"], "myapp");
         assert_eq!(parsed["given"], serde_json::json!(["dev"]));
         assert_eq!(parsed["denied"], serde_json::json!(["production"]));
-        assert!(!fetch_line.contains(&priv_key));
+        assert!(!fetch_line.contains(priv_key.as_str()));
 
         let loaded_line = format_log_line(
             "2026-12-07T00:00:00Z",
@@ -760,6 +773,6 @@ mod tests {
         );
         let loaded: serde_json::Value = serde_json::from_str(&loaded_line).unwrap();
         assert_eq!(loaded["event"], "loaded");
-        assert!(!loaded_line.contains(&priv_key));
+        assert!(!loaded_line.contains(priv_key.as_str()));
     }
 }

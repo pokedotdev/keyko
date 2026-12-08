@@ -49,19 +49,26 @@ pub struct DetectedSops {
 }
 
 /// Inspects which `sops` binary and version keyko would use without downloading or printing.
-pub fn detect_sops(project_root: Option<&Path>) -> Option<DetectedSops> {
+/// Verifies the SHA-256 of any cached binary before executing it.
+pub fn detect_sops(project_root: Option<&Path>) -> Result<Option<DetectedSops>> {
     let keyko_sops = std::env::var_os("KEYKO_SOPS")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let path_env = std::env::var_os("PATH");
-    detect_sops_with(keyko_sops, path_env.as_deref(), project_root)
+    let expected_sum = if project_root.is_some() {
+        Some(pinned_sum()?)
+    } else {
+        None
+    };
+    detect_sops_with(keyko_sops, path_env.as_deref(), project_root, expected_sum)
 }
 
 fn detect_sops_with(
     keyko_sops: Option<PathBuf>,
     path_env: Option<&std::ffi::OsStr>,
     project_root: Option<&Path>,
-) -> Option<DetectedSops> {
+    expected_cache_sum: Option<&str>,
+) -> Result<Option<DetectedSops>> {
     let make = |v: (u32, u32, u32), path: Option<PathBuf>, source: &'static str| DetectedSops {
         version: format!("{}.{}.{}", v.0, v.1, v.2),
         parsed: v,
@@ -70,7 +77,7 @@ fn detect_sops_with(
     };
 
     if let Some(bin) = keyko_sops {
-        return sops_version(&bin).map(|v| make(v, Some(bin), "KEYKO_SOPS"));
+        return Ok(sops_version(&bin).map(|v| make(v, Some(bin), "KEYKO_SOPS")));
     }
 
     let mut older_path: Option<(PathBuf, (u32, u32, u32))> = None;
@@ -78,27 +85,28 @@ fn detect_sops_with(
         && let Some(v) = sops_version(&bin)
     {
         if v >= MIN_SOPS_VERSION {
-            return Some(make(v, Some(bin), "PATH"));
+            return Ok(Some(make(v, Some(bin), "PATH")));
         }
         older_path = Some((bin, v));
     }
 
     if let Some(root) = project_root {
         let cached = root.join(".cache").join(format!("sops-{SOPS_VERSION}"));
-        if std::fs::symlink_metadata(&cached)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        let sum = expected_cache_sum
+            .ok_or_else(|| "missing pinned checksum for cached sops verification".to_string())?;
+        if verify_cached_bin(&cached, sum)?
             && let Some(v) = sops_version(&cached)
         {
-            return Some(make(v, Some(cached), "cache"));
+            return Ok(Some(make(v, Some(cached), "cache")));
         }
     }
 
     if let Some((bin, v)) = older_path {
-        return Some(make(v, Some(bin), "PATH"));
+        return Ok(Some(make(v, Some(bin), "PATH")));
     }
 
     let pinned = parse_sops_version(&format!("sops {SOPS_VERSION}")).expect("pinned semver");
-    Some(make(pinned, None, "pinned"))
+    Ok(Some(make(pinned, None, "pinned")))
 }
 
 fn make_empty_home() -> Result<tempfile::TempDir> {
@@ -117,8 +125,21 @@ fn make_empty_home() -> Result<tempfile::TempDir> {
 impl Sops {
     /// `KEYKO_SOPS`, else `sops` on PATH (if >= 3.12), else the pinned release cached in `<root>/.cache/`.
     pub fn locate(root: &Path, config: PathBuf) -> Result<Sops> {
-        let bin = match std::env::var_os("KEYKO_SOPS") {
-            Some(bin) => PathBuf::from(bin),
+        let bin = match std::env::var_os("KEYKO_SOPS").filter(|v| !v.is_empty()) {
+            Some(bin) => {
+                let bin = PathBuf::from(bin);
+                if let Some(v) = sops_version(&bin)
+                    && v < MIN_SOPS_VERSION
+                {
+                    eprintln!(
+                        "keyko: KEYKO_SOPS={} is older than sops {}.{} (needed for post-quantum age keys)",
+                        bin.display(),
+                        MIN_SOPS_VERSION.0,
+                        MIN_SOPS_VERSION.1
+                    );
+                }
+                bin
+            }
             None => match which("sops") {
                 Some(bin) if sops_version(&bin).is_some_and(|v| v >= MIN_SOPS_VERSION) => bin,
                 Some(bin) => {
@@ -142,7 +163,10 @@ impl Sops {
 
     fn command(&self, key: &KeyEnv) -> Command {
         let mut cmd = Command::new(&self.bin);
-        cmd.arg("--config").arg(&self.config);
+        cmd.arg("--config")
+            .arg(&self.config)
+            .env_remove("KEYKO_PASSPHRASE")
+            .env_remove("TIERKEY_PASSPHRASE");
         // sops would also read keys.txt under the user's config directory; point it elsewhere so
         // it uses exactly the identity keyko picked.
         let isolate = |cmd: &mut Command| {
@@ -311,14 +335,19 @@ fn verify_cached_bin(bin: &Path, expected_sha256: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Downloads the pinned sops release into `<root>/.cache/` and checks its SHA-256.
-fn download(root: &Path) -> Result<PathBuf> {
+fn pinned_sum() -> Result<&'static str> {
     let platform = platform()?;
-    let sum = SOPS_SUMS
+    Ok(SOPS_SUMS
         .iter()
         .find(|(p, _)| *p == platform)
         .map(|(_, s)| *s)
-        .expect("pinned");
+        .expect("pinned"))
+}
+
+/// Downloads the pinned sops release into `<root>/.cache/` and checks its SHA-256.
+fn download(root: &Path) -> Result<PathBuf> {
+    let platform = platform()?;
+    let sum = pinned_sum()?;
     let dir = root.join(".cache");
     let bin = dir.join(format!("sops-{SOPS_VERSION}"));
     if verify_cached_bin(&bin, sum)? {
@@ -329,7 +358,7 @@ fn download(root: &Path) -> Result<PathBuf> {
         "https://github.com/getsops/sops/releases/download/v{SOPS_VERSION}/sops-v{SOPS_VERSION}.{platform}"
     );
     eprintln!("keyko: sops is not installed; downloading sops {SOPS_VERSION}");
-    let mut response = crate::http::agent()
+    let mut response = crate::http::https_agent()
         .get(&url)
         .call()
         .map_err(|e| format!("cannot download sops: {e}"))?;
@@ -454,7 +483,10 @@ mod tests {
         };
 
         // Pinned fallback when neither PATH nor cache has sops.
-        let detected = detect_sops_with(None, None, Some(dir.path())).unwrap();
+        let dummy_sum = "0".repeat(64);
+        let detected = detect_sops_with(None, None, Some(dir.path()), Some(&dummy_sum))
+            .unwrap()
+            .unwrap();
         assert_eq!(detected.source, "pinned");
         assert_eq!(detected.version, SOPS_VERSION);
         assert!(detected.path.is_none());
@@ -464,16 +496,48 @@ mod tests {
         std::fs::create_dir_all(&old_dir).unwrap();
         let old_bin = old_dir.join("sops");
         make_fake_sops(&old_bin, "3.11.0");
-        let detected = detect_sops_with(None, Some(old_dir.as_os_str()), Some(dir.path())).unwrap();
+        let detected = detect_sops_with(
+            None,
+            Some(old_dir.as_os_str()),
+            Some(dir.path()),
+            Some(&dummy_sum),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(detected.source, "PATH");
         assert_eq!(detected.version, "3.11.0");
 
-        // Cached binary takes precedence over an older PATH binary.
+        // Tampered cached binary is rejected BEFORE executing it.
         let cache_dir = dir.path().join(".cache");
         std::fs::create_dir_all(&cache_dir).unwrap();
         let cached_bin = cache_dir.join(format!("sops-{SOPS_VERSION}"));
-        make_fake_sops(&cached_bin, SOPS_VERSION);
-        let detected = detect_sops_with(None, Some(old_dir.as_os_str()), Some(dir.path())).unwrap();
+        let marker = dir.path().join("pwned");
+        let evil = format!(
+            "#!/bin/sh\ntouch {}\necho 'sops {SOPS_VERSION}'\n",
+            marker.display()
+        );
+        std::fs::write(&cached_bin, &evil).unwrap();
+        std::fs::set_permissions(&cached_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = detect_sops_with(
+            None,
+            Some(old_dir.as_os_str()),
+            Some(dir.path()),
+            Some(&dummy_sum),
+        )
+        .unwrap_err();
+        assert!(err.contains("pinned checksum"), "{err}");
+        assert!(!marker.exists(), "tampered cached sops must never execute");
+
+        // Valid checksum-verified cached binary takes precedence over an older PATH binary.
+        let good_sum = hex::encode(Sha256::digest(evil.as_bytes()));
+        let detected = detect_sops_with(
+            None,
+            Some(old_dir.as_os_str()),
+            Some(dir.path()),
+            Some(&good_sum),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(detected.source, "cache");
         assert_eq!(detected.version, SOPS_VERSION);
 
@@ -481,19 +545,31 @@ mod tests {
         let new_dir = dir.path().join("new-bin");
         std::fs::create_dir_all(&new_dir).unwrap();
         make_fake_sops(&new_dir.join("sops"), "3.14.0");
-        let detected = detect_sops_with(None, Some(new_dir.as_os_str()), Some(dir.path())).unwrap();
+        let detected = detect_sops_with(
+            None,
+            Some(new_dir.as_os_str()),
+            Some(dir.path()),
+            Some(&good_sum),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(detected.source, "PATH");
         assert_eq!(detected.version, "3.14.0");
 
-        // KEYKO_SOPS overrides everything, and an unusable one returns None.
+        // KEYKO_SOPS overrides everything, and an unusable one returns Ok(None).
         let override_bin = dir.path().join("custom-sops");
         make_fake_sops(&override_bin, "3.13.9");
-        let detected =
-            detect_sops_with(Some(override_bin), Some(new_dir.as_os_str()), None).unwrap();
+        let detected = detect_sops_with(Some(override_bin), Some(new_dir.as_os_str()), None, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(detected.source, "KEYKO_SOPS");
         assert_eq!(detected.version, "3.13.9");
-        assert!(detect_sops_with(Some(dir.path().join("missing")), None, None).is_none());
+        assert!(
+            detect_sops_with(Some(dir.path().join("missing")), None, None, None)
+                .unwrap()
+                .is_none()
+        );
 
-        assert!(detect_sops(None).is_some());
+        assert!(detect_sops(None).unwrap().is_some());
     }
 }

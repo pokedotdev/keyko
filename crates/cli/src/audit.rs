@@ -241,7 +241,18 @@ pub fn run(cwd: &Path, opts: AuditOptions) -> Result<()> {
         _ => None,
     };
 
-    let sops_info = detect_sops(project_root.as_deref());
+    let sops_info = match detect_sops(project_root.as_deref()) {
+        Ok(info) => info,
+        Err(e) => {
+            findings.push(FindingReport {
+                severity: Severity::Error,
+                category: "sops",
+                message: e,
+                remediation: None,
+            });
+            None
+        }
+    };
     let sops_ver = sops_info.as_ref().map(|s| s.version.clone());
     let sops_source = sops_info.as_ref().map(|s| s.source.to_string());
 

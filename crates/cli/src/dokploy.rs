@@ -18,7 +18,7 @@ impl Dokploy {
         Dokploy {
             url: url.trim_end_matches('/').to_string(),
             key,
-            agent: crate::http::agent(),
+            agent: crate::http::agent_for(url),
         }
     }
 

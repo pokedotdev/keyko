@@ -25,10 +25,14 @@ pub fn validate_https_url(url: &str, label: &str) -> crate::Result<()> {
         let Some(host) = uri.host() else {
             return crate::fail(format!("invalid {label} URL {url}: missing host"));
         };
+        let host_no_brackets = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
         let loopback = host.eq_ignore_ascii_case("localhost")
-            || host == "127.0.0.1"
-            || host == "::1"
-            || host == "[::1]";
+            || host_no_brackets
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
         if loopback || std::env::var("KEYKO_ALLOW_INSECURE_HTTP").as_deref() == Ok("1") {
             return Ok(());
         }
@@ -49,14 +53,27 @@ pub fn validate_server_url(url: &str) -> crate::Result<()> {
 const MAGIC_DNS: &str = "100.100.100.100:53";
 
 /// HTTP statuses come back as responses, not errors, so callers can read error bodies.
-pub fn agent() -> ureq::Agent {
+fn build_agent(https_only: bool) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .https_only(https_only)
         .timeout_global(Some(Duration::from_secs(60)))
         .timeout_connect(Some(Duration::from_secs(10)))
         .user_agent(concat!("keyko/", env!("CARGO_PKG_VERSION")))
         .build();
     ureq::Agent::with_parts(config, DefaultConnector::new(), TailnetResolver)
+}
+
+pub fn https_agent() -> ureq::Agent {
+    build_agent(true)
+}
+
+pub fn agent_for(url: &str) -> ureq::Agent {
+    let is_https = url
+        .trim_start()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    build_agent(is_https)
 }
 
 /// HTTP client for `keyko audit` (public endpoints, short timeouts, explicit redirect inspection).
@@ -152,8 +169,10 @@ mod tests {
     fn validates_server_urls() {
         assert!(validate_server_url("https://keyko.example.ts.net").is_ok());
         assert!(validate_server_url("http://127.0.0.1:8787").is_ok());
+        assert!(validate_server_url("http://127.0.0.2:8787").is_ok());
         assert!(validate_server_url("http://localhost:8787").is_ok());
         assert!(validate_server_url("http://[::1]:8787").is_ok());
+        assert!(validate_https_url("http://dokploy.example.ts.net:3000", "Dokploy").is_err());
 
         for bad in [
             "http://keyko.example.ts.net",

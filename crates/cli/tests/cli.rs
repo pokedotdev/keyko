@@ -37,7 +37,10 @@ struct Key {
 
 fn key() -> Key {
     let (private, public) = generate_key();
-    Key { private, public }
+    Key {
+        private: private.to_string(),
+        public,
+    }
 }
 
 #[allow(deprecated)] // Generates legacy X25519 keys to test backwards compatibility.
@@ -3046,5 +3049,210 @@ fn audit_checks_local_key_and_project_hygiene_without_prompting() {
         leak.stdout.contains("is not encrypted with sops"),
         "{}",
         leak.stdout
+    );
+}
+
+#[test]
+fn audit_rejects_tampered_cached_sops_without_executing() {
+    let repo = Repo::new();
+    let cache_dir = repo.path(".cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let fake_sops = cache_dir.join("sops-3.13.3");
+    let marker = repo.path("pwned");
+    std::fs::write(
+        &fake_sops,
+        format!(
+            "#!/bin/sh\ntouch {}\necho 'sops 3.13.3'\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake_sops, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let empty_bin = repo.path("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let r = repo.run_env(
+        &["audit", "--offline"],
+        "",
+        &[("PATH", empty_bin.to_str().unwrap())],
+    );
+    assert!(!r.ok(), "{}{}", r.stdout, r.stderr);
+    assert!(
+        r.stdout.contains("pinned checksum"),
+        "{}{}",
+        r.stdout,
+        r.stderr
+    );
+    assert!(!marker.exists(), "tampered cached sops executed");
+}
+
+#[test]
+fn strips_passphrase_env_from_run_children() {
+    if !has_sops() {
+        return;
+    }
+    let alice = key();
+    let repo = Repo::new();
+    std::fs::write(repo.path("secrets/config.toml"), people_config(&alice)).unwrap();
+    let alice_file = key_file(&repo, "alice", &alice);
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&alice_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let as_alice = [
+        ("KEYKO_KEY_FILE", alice_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    repo.set_as("dev", "A", "secret_a", &as_alice);
+
+    let mut with_pass = as_alice.to_vec();
+    with_pass.push(("KEYKO_PASSPHRASE", "test-passphrase"));
+    assert!(repo.run_env(&["keygen", "--lock"], "", &with_pass).ok());
+
+    let out = repo.run_env(
+        &[
+            "run",
+            "dev",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s|%s' \"${KEYKO_PASSPHRASE:-}\" \"${TIERKEY_PASSPHRASE:-}\" \"$A\"",
+        ],
+        "",
+        &with_pass,
+    );
+    assert!(out.ok(), "{}", out.stderr);
+    assert_eq!(out.stdout, "||secret_a");
+}
+
+#[test]
+fn require_pq_blocks_writes_to_unrekeyed_files_with_legacy_recipients() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    let old_legacy = legacy_key();
+    repo.held
+        .lock()
+        .unwrap()
+        .insert("dev".into(), old_legacy.private.clone());
+    let pq_dev = repo.levels["dev"].public.clone();
+    let cfg = repo.read("secrets/config.toml");
+    std::fs::write(
+        repo.path("secrets/config.toml"),
+        cfg.replace(&pq_dev, &old_legacy.public),
+    )
+    .unwrap();
+    repo.set("dev", "A", "1");
+
+    // Switch config to PQ + require_pq = true without rekeying secrets/dev.env.
+    std::fs::write(
+        repo.path("secrets/config.toml"),
+        format!("require_pq = true\n{cfg}"),
+    )
+    .unwrap();
+    repo.held.lock().unwrap().insert(
+        "dev".into(),
+        format!("{},{}", repo.levels["dev"].private, old_legacy.private),
+    );
+
+    let set = repo.run_env(&["set", "dev", "B"], "2", &[]);
+    assert!(!set.ok());
+    assert!(
+        set.stderr.contains("require_pq = true")
+            && set
+                .stderr
+                .contains("still encrypted for a legacy X25519 key"),
+        "{}",
+        set.stderr
+    );
+
+    let unset = repo.run(&["unset", "dev", "A"]);
+    assert!(!unset.ok());
+    assert!(
+        unset.stderr.contains("require_pq = true")
+            && unset
+                .stderr
+                .contains("still encrypted for a legacy X25519 key"),
+        "{}",
+        unset.stderr
+    );
+}
+
+#[test]
+fn wrong_passphrase_without_sidecar_reports_decryption_error() {
+    if !has_sops() {
+        return;
+    }
+    let alice = key();
+    let repo = Repo::new();
+    std::fs::write(repo.path("secrets/config.toml"), people_config(&alice)).unwrap();
+    let alice_file = key_file(&repo, "alice", &alice);
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&alice_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let as_alice = [
+        ("KEYKO_KEY_FILE", alice_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    repo.set_as("dev", "A", "1", &as_alice);
+
+    let mut lock_env = as_alice.to_vec();
+    lock_env.push(("KEYKO_PASSPHRASE", "good-pass"));
+    assert!(repo.run_env(&["keygen", "--lock"], "", &lock_env).ok());
+    std::fs::remove_file(format!("{alice_file}.pub")).unwrap();
+
+    let wrong = repo.run_env(
+        &["run", "dev", "--", "true"],
+        "",
+        &[
+            ("KEYKO_KEY_FILE", alice_file.as_str()),
+            ("KEYKO_SERVER", "off"),
+            ("KEYKO_PASSPHRASE", "wrong-pass"),
+        ],
+    );
+    assert!(!wrong.ok());
+    assert!(
+        !wrong.stderr.contains("and you have none") && !wrong.stderr.contains("holds no age key"),
+        "{}",
+        wrong.stderr
+    );
+
+    let fresh_dir = tempfile::tempdir().unwrap();
+    let init = repo.run_in(
+        fresh_dir.path(),
+        &["init"],
+        "",
+        &[
+            ("KEYKO_KEY_FILE", alice_file.as_str()),
+            ("KEYKO_PASSPHRASE", "wrong-pass"),
+        ],
+    );
+    assert!(!init.ok());
+    assert!(
+        !init.stderr.contains("holds no age key; move it away"),
+        "{}",
+        init.stderr
+    );
+}
+
+#[test]
+fn refuses_plain_http_dokploy_outside_loopback() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    repo.set("dev", "A", "1");
+    let r = repo.run_env(
+        &["check", "--remote"],
+        "",
+        &[
+            ("DOKPLOY_URL", "http://dokploy.example.ts.net:3000"),
+            ("DOKPLOY_API_KEY", "dummy"),
+        ],
+    );
+    assert!(!r.ok());
+    assert!(
+        r.stderr.contains("refusing plain HTTP Dokploy"),
+        "{}",
+        r.stderr
     );
 }

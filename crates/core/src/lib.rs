@@ -231,10 +231,13 @@ fn push_literal(out: &mut String, c: char) {
 
 /// A new age hybrid post-quantum key pair (`mlkem768x25519`: private `AGE-SECRET-KEY-PQ-1...`,
 /// public `age1pq1...`).
-pub fn generate_key() -> (String, String) {
+pub fn generate_key() -> (zeroize::Zeroizing<String>, String) {
     let identity = age::pq::Identity::generate();
     let public = identity.to_public().to_string();
-    (identity.to_string().expose_secret().to_string(), public)
+    (
+        zeroize::Zeroizing::new(identity.to_string().expose_secret().to_string()),
+        public,
+    )
 }
 
 /// The public key of an age private key (post-quantum `AGE-SECRET-KEY-PQ-1...` or legacy X25519
