@@ -76,6 +76,7 @@ Do not edit `[people]` in `config.toml` yourself: adding someone also re-encrypt
 
 ```bash
 keyko check                  # before committing anything under secrets/; needs no key
+keyko audit                  # check OSV.dev advisories, releases, and local hygiene (or --offline)
 ```
 
 It fails on a plaintext value, a stray file under `secrets/`, a stale `.sops.yaml`, a file not encrypted for its recipients, or an environment directory missing from `[[branches]]`. Fix the cause it names. If a fix needs `keyko rekey`, hand that to the user unless every file involved is `dev`.

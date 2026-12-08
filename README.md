@@ -64,6 +64,7 @@ keyko keygen --lock               # optional: encrypt ~/.config/keyko/key.txt wi
 keyko set dev DATABASE_URL        # prompted, hidden; creates secrets/dev.env
 keyko run dev -- pnpm dev
 keyko check && git add secrets && git commit -m "secrets: add DATABASE_URL" && git push
+keyko audit                       # check OSV.dev advisories, latest releases, and local hygiene
 ```
 
 Add a teammate:

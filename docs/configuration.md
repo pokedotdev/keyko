@@ -9,6 +9,7 @@ keyko looks for `secrets/config.toml` in the current directory or above it. `key
 project = "myapp"                          # the project's name on the key server
 require_pq = true                          # require post-quantum hybrid age1pq1... keys (set by `keyko init`)
 # max_age_days = 90                        # warn in `keyko check` when a file has not been rotated within N days
+# ignore_advisories = ["GHSA-jgf3-f6rg-8x3h"] # silence specific upstream advisory IDs or aliases in `keyko audit`
 server = "https://keyko.example.ts.net"    # the key server (https:// required outside loopback); KEYKO_SERVER overrides it
 auto = "{env}/pages.env"                   # what `run auto` opens (the default)
 
@@ -74,6 +75,7 @@ Optional policy keys:
 
 - `require_pq = true`: blocks `keyko check`, `set`, and adding legacy keys while still allowing migration commands (`keygen --upgrade`, `rotate-level`, `rekey`).
 - `max_age_days = N`: makes `keyko check` warn when a file's `sops_lastmodified` date is older than `N` days, prompting you to run `keyko rekey --rotate` and rotate long-lived secrets.
+- `ignore_advisories = [...]`: silences matching advisory IDs or aliases in `keyko audit` (useful for upstream `sops` or `age` advisories that do not apply to your usage).
 - `server`: must use `https://` for remote hosts (loopback `http://` is allowed, or set `KEYKO_ALLOW_INSECURE_HTTP=1` for local tests).
 
 ## Levels
