@@ -628,14 +628,14 @@ fn build_query_specs(
     let mut specs = vec![
         QuerySpec {
             component: "keyko",
-            ecosystem: "Crates.io",
+            ecosystem: "crates.io",
             package: "keyko".into(),
             version: keyko_ver.into(),
             upstream: false,
         },
         QuerySpec {
             component: "keyko",
-            ecosystem: "Crates.io",
+            ecosystem: "crates.io",
             package: "keyko-core".into(),
             version: keyko_ver.into(),
             upstream: false,
@@ -651,7 +651,7 @@ fn build_query_specs(
     if let Some(age) = age_ver {
         specs.push(QuerySpec {
             component: "age",
-            ecosystem: "Crates.io",
+            ecosystem: "crates.io",
             package: "age".into(),
             version: age.into(),
             upstream: true,
@@ -700,10 +700,30 @@ fn query_osv(
         .send(payload)
         .map_err(|e| format!("cannot reach OSV.dev at {osv_base}: {e}"))?;
     if response.status() != 200 {
-        return fail(format!(
-            "OSV.dev querybatch returned HTTP {}",
-            response.status()
-        ));
+        let detail = read_bounded_body(&mut response, "OSV.dev querybatch")
+            .ok()
+            .map(|b| {
+                let msg = serde_json::from_str::<serde_json::Value>(&b)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("message")
+                            .and_then(|m| m.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or(b);
+                sanitize_terminal(&msg)
+            })
+            .filter(|s| !s.is_empty());
+        return match detail {
+            Some(msg) => fail(format!(
+                "OSV.dev querybatch returned HTTP {}: {msg}",
+                response.status()
+            )),
+            None => fail(format!(
+                "OSV.dev querybatch returned HTTP {}",
+                response.status()
+            )),
+        };
     }
     let body = read_bounded_body(&mut response, "OSV.dev querybatch")?;
     let batch: OsvBatchResponse = serde_json::from_str(&body)

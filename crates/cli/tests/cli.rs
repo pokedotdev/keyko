@@ -2584,19 +2584,24 @@ fn clean_osv_mock() -> Fake {
         if req.path == "/v1/querybatch" {
             let body: Value = serde_json::from_str(&req.body).unwrap();
             let queries = body["queries"].as_array().unwrap();
-            let names: Vec<&str> = queries
+            let pairs: Vec<(&str, &str)> = queries
                 .iter()
-                .map(|q| q["package"]["name"].as_str().unwrap())
+                .map(|q| {
+                    (
+                        q["package"]["ecosystem"].as_str().unwrap(),
+                        q["package"]["name"].as_str().unwrap(),
+                    )
+                })
                 .collect();
-            assert!(names.contains(&"keyko"), "{names:?}");
-            assert!(names.contains(&"keyko-core"), "{names:?}");
-            assert!(names.contains(&"@pokedotdev/keyko"), "{names:?}");
-            assert!(names.contains(&"age"), "{names:?}");
+            assert!(pairs.contains(&("crates.io", "keyko")), "{pairs:?}");
+            assert!(pairs.contains(&("crates.io", "keyko-core")), "{pairs:?}");
+            assert!(pairs.contains(&("npm", "@pokedotdev/keyko")), "{pairs:?}");
+            assert!(pairs.contains(&("crates.io", "age")), "{pairs:?}");
             assert!(
-                names
+                pairs
                     .iter()
-                    .any(|n| n.starts_with("github.com/getsops/sops")),
-                "{names:?}"
+                    .any(|(eco, n)| *eco == "Go" && n.starts_with("github.com/getsops/sops")),
+                "{pairs:?}"
             );
             let empty: Vec<Value> = vec![json!({}); queries.len()];
             (200, json!({"results": empty}).to_string())
@@ -2715,7 +2720,7 @@ fn audit_reports_keyko_advisory_as_error_and_sanitizes_output() {
                 "id": "GHSA-test-keyko-1",
                 "summary": "\x1b[31mEvil ANSI\x1b[0m\x1b]2;pwn\x07\nLine2",
                 "affected": [{
-                    "package": {"ecosystem": "Crates.io", "name": "keyko"},
+                    "package": {"ecosystem": "crates.io", "name": "keyko"},
                     "ranges": [{"events": [{"introduced": "0"}, {"fixed": "0.9.0"}]}]
                 }],
                 "references": [{
