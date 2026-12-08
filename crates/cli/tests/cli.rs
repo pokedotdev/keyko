@@ -3379,3 +3379,132 @@ fn install_hook_works_in_subdirectory_and_keygen_rejects_conflicting_flags() {
         conflict.stderr
     );
 }
+
+#[test]
+fn self_key_replacement_and_self_removal_rotate_data_keys() {
+    if !has_sops() {
+        return;
+    }
+    let line_with = |text: &str, prefix: &str| -> String {
+        text.lines()
+            .find(|l| l.starts_with(prefix))
+            .map(str::to_string)
+            .unwrap_or_default()
+    };
+
+    let repo = Repo::new();
+    let alice = key();
+    std::fs::write(repo.path("secrets/config.toml"), people_config(&alice)).unwrap();
+    let alice_file = key_file(&repo, "alice", &alice);
+    let as_alice = [
+        ("KEYKO_KEY_FILE", alice_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    for (target, name, value) in [("dev", "A", "a"), ("production/api", "P", "p")] {
+        let r = repo.run_env(&["set", target, name], value, &as_alice);
+        assert!(r.ok(), "{}", r.stderr);
+    }
+
+    // 1. Replacing your own key rotates data keys while your old key still decrypts.
+    let alice2 = key();
+    let alice2_file = key_file(&repo, "alice2", &alice2);
+    let as_alice2 = [
+        ("KEYKO_KEY_FILE", alice2_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    let dev_before = repo.read("secrets/dev.env");
+    let prod_before = repo.read("secrets/production/api.env");
+
+    let replace = repo.run_env(&["people", "add", "alice", &alice2.public], "", &as_alice);
+    assert!(replace.ok(), "{}{}", replace.stdout, replace.stderr);
+    assert!(repo.run(&["check"]).ok());
+
+    assert_eq!(repo.value("dev", "A", &as_alice2).stdout, "a");
+    assert_eq!(repo.value("production/api", "P", &as_alice2).stdout, "p");
+    assert!(!repo.value("dev", "A", &as_alice).ok());
+    assert!(!repo.value("production/api", "P", &as_alice).ok());
+
+    let recips = repo.run(&["recipients", "--full"]);
+    assert!(recips.stdout.contains(&alice2.public), "{}", recips.stdout);
+    assert!(!recips.stdout.contains(&alice.public), "{}", recips.stdout);
+
+    let dev_after_replace = repo.read("secrets/dev.env");
+    let prod_after_replace = repo.read("secrets/production/api.env");
+    assert_ne!(
+        line_with(&dev_before, "A="),
+        line_with(&dev_after_replace, "A=")
+    );
+    assert_ne!(
+        line_with(&dev_before, "sops_age__list_0__map_enc"),
+        line_with(&dev_after_replace, "sops_age__list_0__map_enc")
+    );
+    assert_ne!(
+        line_with(&prod_before, "P="),
+        line_with(&prod_after_replace, "P=")
+    );
+    assert_ne!(
+        line_with(&prod_before, "sops_age__list_0__map_enc"),
+        line_with(&prod_after_replace, "sops_age__list_0__map_enc")
+    );
+
+    // 2. Removing yourself after handing off levels rotates data keys before dropping your key.
+    let bob = key();
+    let bob_file = key_file(&repo, "bob", &bob);
+    let as_bob = [
+        ("KEYKO_KEY_FILE", bob_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    let add_bob = repo.run_env(
+        &[
+            "people",
+            "add",
+            "bob",
+            &bob.public,
+            "--levels",
+            "dev,production,preview",
+        ],
+        "",
+        &as_alice2,
+    );
+    assert!(add_bob.ok(), "{}{}", add_bob.stdout, add_bob.stderr);
+
+    let dev_before_remove = repo.read("secrets/dev.env");
+    let prod_before_remove = repo.read("secrets/production/api.env");
+
+    let remove_self = repo.run_env(&["people", "remove", "alice"], "", &as_alice2);
+    assert!(
+        remove_self.ok(),
+        "{}{}",
+        remove_self.stdout,
+        remove_self.stderr
+    );
+    assert!(repo.run(&["check"]).ok());
+
+    assert_eq!(repo.value("dev", "A", &as_bob).stdout, "a");
+    assert_eq!(repo.value("production/api", "P", &as_bob).stdout, "p");
+    assert!(!repo.value("dev", "A", &as_alice2).ok());
+    assert!(!repo.value("production/api", "P", &as_alice2).ok());
+
+    let recips = repo.run(&["recipients", "--full"]);
+    assert!(recips.stdout.contains(&bob.public), "{}", recips.stdout);
+    assert!(!recips.stdout.contains(&alice2.public), "{}", recips.stdout);
+
+    let dev_after_remove = repo.read("secrets/dev.env");
+    let prod_after_remove = repo.read("secrets/production/api.env");
+    assert_ne!(
+        line_with(&dev_before_remove, "A="),
+        line_with(&dev_after_remove, "A=")
+    );
+    assert_ne!(
+        line_with(&dev_before_remove, "sops_age__list_0__map_enc"),
+        line_with(&dev_after_remove, "sops_age__list_0__map_enc")
+    );
+    assert_ne!(
+        line_with(&prod_before_remove, "P="),
+        line_with(&prod_after_remove, "P=")
+    );
+    assert_ne!(
+        line_with(&prod_before_remove, "sops_age__list_0__map_enc"),
+        line_with(&prod_after_remove, "sops_age__list_0__map_enc")
+    );
+}

@@ -55,11 +55,7 @@ pub fn detect_sops(project_root: Option<&Path>) -> Result<Option<DetectedSops>> 
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let path_env = std::env::var_os("PATH");
-    let expected_sum = if project_root.is_some() {
-        Some(pinned_sum()?)
-    } else {
-        None
-    };
+    let expected_sum = pinned_sum().ok();
     detect_sops_with(keyko_sops, path_env.as_deref(), project_root, expected_sum)
 }
 
@@ -92,12 +88,21 @@ fn detect_sops_with(
 
     if let Some(root) = project_root {
         let cached = root.join(".cache").join(format!("sops-{SOPS_VERSION}"));
-        let sum = expected_cache_sum
-            .ok_or_else(|| "missing pinned checksum for cached sops verification".to_string())?;
-        if verify_cached_bin(&cached, sum)?
-            && let Some(v) = sops_version(&cached)
-        {
-            return Ok(Some(make(v, Some(cached), "cache")));
+        match std::fs::symlink_metadata(&cached) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
+                let sum = expected_cache_sum.ok_or_else(|| {
+                    format!(
+                        "cached {} cannot be verified on this platform (no pinned checksum); remove it and retry",
+                        cached.display()
+                    )
+                })?;
+                if verify_cached_bin(&cached, sum)?
+                    && let Some(v) = sops_version(&cached)
+                {
+                    return Ok(Some(make(v, Some(cached), "cache")));
+                }
+            }
         }
     }
 
@@ -409,6 +414,8 @@ fn parse_sops_version(output: &str) -> Option<(u32, u32, u32)> {
 fn sops_version(bin: &Path) -> Option<(u32, u32, u32)> {
     let out = Command::new(bin)
         .args(["--version", "--disable-version-check"])
+        .env_remove("KEYKO_PASSPHRASE")
+        .env_remove("TIERKEY_PASSPHRASE")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
@@ -507,6 +514,20 @@ mod tests {
         assert_eq!(detected.source, "PATH");
         assert_eq!(detected.version, "3.11.0");
 
+        // Platforms without a pinned checksum still succeed when no cached binary exists.
+        let detected = detect_sops_with(None, Some(old_dir.as_os_str()), Some(dir.path()), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(detected.source, "PATH");
+        assert_eq!(detected.version, "3.11.0");
+        assert_eq!(
+            detect_sops_with(None, None, Some(dir.path()), None)
+                .unwrap()
+                .unwrap()
+                .source,
+            "pinned"
+        );
+
         // Tampered cached binary is rejected BEFORE executing it.
         let cache_dir = dir.path().join(".cache");
         std::fs::create_dir_all(&cache_dir).unwrap();
@@ -527,6 +548,15 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("pinned checksum"), "{err}");
         assert!(!marker.exists(), "tampered cached sops must never execute");
+
+        // Cached binary also fails closed when this platform has no pinned checksum.
+        let err =
+            detect_sops_with(None, Some(old_dir.as_os_str()), Some(dir.path()), None).unwrap_err();
+        assert!(err.contains("no pinned checksum"), "{err}");
+        assert!(
+            !marker.exists(),
+            "unverifiable cached sops must never execute"
+        );
 
         // Valid checksum-verified cached binary takes precedence over an older PATH binary.
         let good_sum = hex::encode(Sha256::digest(evil.as_bytes()));

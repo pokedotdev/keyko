@@ -1262,26 +1262,62 @@ impl Ctx {
         Ok(())
     }
 
-    /// A new data key for each file, so old copies' keys cannot open future values.
-    fn rotate_data_keys(&self, files: &[PathBuf], key: &KeyEnv) -> Result<()> {
+    /// Rotates each file's data key and syncs its age recipients in one `sops rotate` call,
+    /// so removing or replacing the caller's own key works while their old key still decrypts.
+    fn rotate_and_update_keys(&self, files: &[PathBuf], key: &KeyEnv) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
         let sops = self.sops()?;
         for file in files {
-            sops.output(key, &["rotate", "--in-place", &path_str(file)?], None)?;
+            let want: BTreeSet<String> = self
+                .config()
+                .recipients_for(&self.project.rel(file))?
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+            let have: BTreeSet<String> = dotenv::recipients(&read(file)?).into_iter().collect();
+            let add_arg = want
+                .difference(&have)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(",");
+            let rm_arg = have
+                .difference(&want)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(",");
+            let path = path_str(file)?;
+            let mut args = vec!["rotate", "--in-place"];
+            if !add_arg.is_empty() {
+                args.push("--add-age");
+                args.push(&add_arg);
+            }
+            if !rm_arg.is_empty() {
+                args.push("--rm-age");
+                args.push(&rm_arg);
+            }
+            args.push(&path);
+            sops.output(key, &args, None)?;
         }
         Ok(())
     }
 
     fn rekey(&self, rotate: bool) -> Result<()> {
+        self.rekey_files(rotate, &BTreeSet::new())
+    }
+
+    fn rekey_files(&self, rotate_all: bool, force_rotate: &BTreeSet<PathBuf>) -> Result<()> {
         if self.project.write_sops_yaml()? {
             info("updated secrets/.sops.yaml");
         }
         let files = self.project.all_files();
         let keys = Keys::new(&self.project);
         let key = keys.for_rewrite(&self.levels_of(&files)?)?;
-        let to_rotate: Vec<PathBuf> = if rotate {
+        let to_rotate: Vec<PathBuf> = if rotate_all {
             files.clone()
         } else {
-            let mut migrating = Vec::new();
+            let mut rotating = Vec::new();
             for file in &files {
                 let rel = self.project.rel(file);
                 let want: BTreeSet<String> = self
@@ -1293,14 +1329,20 @@ impl Ctx {
                 let has_removed_legacy = dotenv::recipients(&read(file)?)
                     .into_iter()
                     .any(|k| !is_pq_public_key(&k) && !want.contains(&k));
-                if has_removed_legacy {
-                    migrating.push(file.clone());
+                if force_rotate.contains(file) || has_removed_legacy {
+                    rotating.push(file.clone());
                 }
             }
-            migrating
+            rotating
         };
-        self.update_keys(&files, &key)?;
-        self.rotate_data_keys(&to_rotate, &key)?;
+        let rotate_set: BTreeSet<&PathBuf> = to_rotate.iter().collect();
+        let update_only: Vec<PathBuf> = files
+            .iter()
+            .filter(|f| !rotate_set.contains(*f))
+            .cloned()
+            .collect();
+        self.update_keys(&update_only, &key)?;
+        self.rotate_and_update_keys(&to_rotate, &key)?;
         if to_rotate.is_empty() {
             info(&format!("rekeyed {} files", files.len()));
         } else {
@@ -1337,10 +1379,8 @@ impl Ctx {
             info(&format!("no file is encrypted for {public_key}"));
             return Ok(());
         }
-        self.rekey(false)?;
-        let keys = Keys::new(&self.project);
-        let key = keys.for_rewrite(&self.levels_of(&affected)?)?;
-        self.rotate_data_keys(&affected, &key)?;
+        let affected_set: BTreeSet<PathBuf> = affected.iter().cloned().collect();
+        self.rekey_files(false, &affected_set)?;
         println!(
             "The key could open these values, which stay readable in git history. Rotate them:"
         );
@@ -1636,9 +1676,8 @@ impl Ctx {
             project: self.set_level_public_key(level, &public)?,
         };
         rotated.project.write_sops_yaml()?;
-        // New data keys while the old level key still opens the files, then the new recipients.
-        rotated.rotate_data_keys(&files, &old)?;
-        rotated.update_keys(&files, &old)?;
+        // New data keys and updated recipients in one pass while the old level key still opens the files.
+        rotated.rotate_and_update_keys(&files, &old)?;
         info(&format!(
             "level {level} is now {}; commit secrets/",
             short_public_key(&public)
@@ -2054,20 +2093,29 @@ impl Ctx {
             Some(old_key) => self.files_for_key(old_key)?,
             None => Vec::new(),
         };
+        let mut all_touched: BTreeSet<PathBuf> = stale.iter().cloned().collect();
+        all_touched.extend(rotate.iter().cloned());
+        let all_touched: Vec<PathBuf> = all_touched.into_iter().collect();
         let key_env = match key_env {
             Some(env) => env,
-            None if stale.is_empty() => KeyEnv::None,
+            None if all_touched.is_empty() => KeyEnv::None,
             None => Keys::new(&self.project)
-                .for_rewrite(&self.levels_of(&stale)?)
+                .for_rewrite(&self.levels_of(&all_touched)?)
                 .map_err(|e| {
                     format!(
                         "nothing changed: re-encrypting {name}'s files needs keys you lack: {e}"
                     )
                 })?,
         };
+        let rotate_set: BTreeSet<&PathBuf> = rotate.iter().collect();
+        let update_only: Vec<PathBuf> = stale
+            .iter()
+            .filter(|f| !rotate_set.contains(*f))
+            .cloned()
+            .collect();
         let updated = self.save_config(&text)?;
-        updated.update_keys(&stale, &key_env)?;
-        updated.rotate_data_keys(&rotate, &key_env)?;
+        updated.update_keys(&update_only, &key_env)?;
+        updated.rotate_and_update_keys(&rotate, &key_env)?;
         let what = match (&old, &replaced) {
             (None, _) => format!("added {name} with levels {}", new_levels.join(", ")),
             (Some(_), Some(_)) => format!("replaced {name}'s key"),
@@ -2076,7 +2124,7 @@ impl Ctx {
         Ok(Some(Added {
             updated,
             what,
-            count: stale.len(),
+            count: all_touched.len(),
             rotate,
         }))
     }
@@ -2160,8 +2208,7 @@ impl Ctx {
             })?
         };
         let updated = self.save_config(&text)?;
-        updated.update_keys(&affected, &key_env)?;
-        updated.rotate_data_keys(&affected, &key_env)?;
+        updated.rotate_and_update_keys(&affected, &key_env)?;
         info(&format!(
             "{}; re-encrypted {} files with new data keys. Commit and push secrets/",
             if kept.is_empty() {
