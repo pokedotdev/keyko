@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use keyko_core::{
-    AGENT_LEVEL, AccessResponse, KeysResponse, decrypt_passphrase, is_encrypted_key_file,
-    is_pq_public_key, is_public_key, public_key_of,
+    AccessResponse, KeysResponse, decrypt_passphrase, is_encrypted_key_file, is_pq_public_key,
+    is_public_key, public_key_of,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -41,7 +41,7 @@ impl std::fmt::Debug for KeyEnv {
 
 pub struct Keys<'a> {
     project: &'a Project,
-    /// Claude Code (`CLAUDECODE=1`): only the agent level, never the break-glass key.
+    /// Coding agent detected via standard agent environment variables.
     pub agent: bool,
     /// Level keys fetched so far: each invocation asks the server at most once per level.
     fetched: RefCell<BTreeMap<String, Zeroizing<String>>>,
@@ -51,8 +51,29 @@ pub struct Keys<'a> {
     mine_cache: RefCell<Option<Result<Mine>>>,
 }
 
+/// Environment variables set by coding agents (generic standards and known tools).
+pub const AGENT_ENV_VARS: &[&str] = &[
+    "KEYKO_AGENT",
+    "AI_AGENT",
+    "CODING_AGENT",
+    "CLAUDECODE",
+    "CODEX_CI",
+    "CODEX_SANDBOX",
+    "GEMINI_CLI",
+    "OPENCODE",
+    "CURSOR_AGENT",
+    "CLINE_ACTIVE",
+    "AIDER",
+    "AMP_CURRENT_THREAD_ID",
+    "ANTIGRAVITY_AGENT",
+];
+
 pub fn is_agent() -> bool {
-    std::env::var_os("CLAUDECODE").is_some_and(|v| !v.is_empty())
+    AGENT_ENV_VARS.iter().any(|name| {
+        std::env::var_os(name).is_some_and(|v| {
+            !v.is_empty() && v != "0" && v.to_str().is_none_or(|s| !s.eq_ignore_ascii_case("false"))
+        })
+    })
 }
 
 fn env_set(name: &str) -> bool {
@@ -438,7 +459,7 @@ impl<'a> Keys<'a> {
             blocked_break_glass: false,
         };
         if let Some(file) = KeyFile::try_read(&personal_key_file())? {
-            if self.agent && is_break_glass(&file) {
+            if self.agent && !config.agents.allow_break_glass && is_break_glass(&file) {
                 mine.blocked_break_glass = true;
             } else {
                 mine.person = person_in(&file);
@@ -476,16 +497,17 @@ impl<'a> Keys<'a> {
         if levels.is_empty() {
             return Ok(KeyEnv::None);
         }
+        let config = &self.project.config;
         if self.agent
-            && let Some(level) = levels.iter().find(|l| *l != AGENT_LEVEL)
+            && let Some(level) = levels.iter().find(|l| !config.agents.allows_level(l))
         {
             return fail(format!(
-                "agents can only open {AGENT_LEVEL}-level files, and this needs level {level}; \
+                "agents can only open {} files, and this needs level {level}; \
                  ask the user to run it: {}",
+                config.agents.allowed_files_desc(),
                 this_command()
             ));
         }
-        let config = &self.project.config;
         let mine = self.try_mine()?;
         let person = mine
             .person
@@ -505,7 +527,8 @@ impl<'a> Keys<'a> {
             .cloned()
             .collect();
         let break_glass = self.break_glass_file();
-        let has_break_glass = !self.agent
+        let allow_break_glass = !self.agent || config.agents.allow_break_glass;
+        let has_break_glass = allow_break_glass
             && mine.files.iter().all(|f| f.path != break_glass)
             && break_glass.metadata().is_ok_and(|m| m.len() > 0);
         let mut use_break_glass = with_break_glass && has_break_glass;
@@ -539,8 +562,9 @@ impl<'a> Keys<'a> {
                 }
                 None if self.agent => {
                     return fail(format!(
-                        "agents need the key server or a personal key for level {AGENT_LEVEL}, \
-                         and this project has no key server; run: keyko join"
+                        "agents need the key server or a personal key for {}, \
+                         and this project has no key server; run: keyko join",
+                        config.agents.levels_summary()
                     ));
                 }
                 None => {
@@ -554,7 +578,7 @@ impl<'a> Keys<'a> {
         }
         if use_break_glass {
             if !covers_requested
-                && !self.agent
+                && allow_break_glass
                 && mine.person.is_none()
                 && mine
                     .files

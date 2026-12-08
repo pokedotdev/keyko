@@ -237,8 +237,22 @@ env = "preview"
             let strip = ["SOPS_", "KEYKO_", "GITHUB_", "DOKPLOY_", "CF_PAGES"]
                 .iter()
                 .any(|p| k.starts_with(p))
-                || k == "CLAUDECODE"
-                || k == "XDG_CACHE_HOME";
+                || [
+                    "AI_AGENT",
+                    "CODING_AGENT",
+                    "CLAUDECODE",
+                    "CODEX_CI",
+                    "CODEX_SANDBOX",
+                    "GEMINI_CLI",
+                    "OPENCODE",
+                    "CURSOR_AGENT",
+                    "CLINE_ACTIVE",
+                    "AIDER",
+                    "AMP_CURRENT_THREAD_ID",
+                    "ANTIGRAVITY_AGENT",
+                    "XDG_CACHE_HOME",
+                ]
+                .contains(&k.as_str());
             if strip {
                 cmd.env_remove(k);
             }
@@ -1899,7 +1913,19 @@ fn init_starts_a_project_opened_by_your_own_key() {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_keyko"));
         cmd.args(args)
             .current_dir(root.join("web"))
+            .env_remove("KEYKO_AGENT")
+            .env_remove("AI_AGENT")
+            .env_remove("CODING_AGENT")
             .env_remove("CLAUDECODE")
+            .env_remove("CODEX_CI")
+            .env_remove("CODEX_SANDBOX")
+            .env_remove("GEMINI_CLI")
+            .env_remove("OPENCODE")
+            .env_remove("CURSOR_AGENT")
+            .env_remove("CLINE_ACTIVE")
+            .env_remove("AIDER")
+            .env_remove("AMP_CURRENT_THREAD_ID")
+            .env_remove("ANTIGRAVITY_AGENT")
             .env_remove("SOPS_AGE_KEY")
             .env_remove("SOPS_AGE_KEY_FILE")
             .env("KEYKO_KEY_FILE", &key_file)
@@ -3506,5 +3532,120 @@ fn self_key_replacement_and_self_removal_rotate_data_keys() {
     assert_ne!(
         line_with(&prod_before_remove, "sops_age__list_0__map_enc"),
         line_with(&prod_after_remove, "sops_age__list_0__map_enc")
+    );
+}
+
+#[test]
+fn multi_agent_detection_and_configurable_policy() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    repo.set("dev", "A", "dev-val");
+    repo.set("production/api", "P", "prod-val");
+
+    // Standard agent env vars all trigger agent mode; "0" and "false" do not.
+    for var in [
+        "AI_AGENT",
+        "CODEX_CI",
+        "OPENCODE",
+        "KEYKO_AGENT",
+        "CURSOR_AGENT",
+    ] {
+        let env = [(var, "1")];
+        assert_eq!(repo.value("dev", "A", &env).stdout, "dev-val", "{var}");
+        let blocked = repo.value("production/api", "P", &env);
+        assert!(!blocked.ok(), "{var} should block production");
+        assert!(
+            blocked
+                .stderr
+                .contains("agents can only open dev-level files"),
+            "{var}: {}",
+            blocked.stderr
+        );
+    }
+    assert_eq!(
+        repo.value("production/api", "P", &[("AI_AGENT", "0")])
+            .stdout,
+        "prod-val"
+    );
+    assert_eq!(
+        repo.value("production/api", "P", &[("KEYKO_AGENT", "false")])
+            .stdout,
+        "prod-val"
+    );
+
+    // Default policy blocks install-hook and sync even when levels would allow it.
+    let agent = [("AI_AGENT", "1")];
+    assert!(
+        !repo.run_env(&["install-hook"], "", &agent).ok(),
+        "default policy should block install-hook"
+    );
+    let sync_denied = repo.run_env(&["sync", "production/api"], "", &agent);
+    assert!(!sync_denied.ok());
+    assert!(
+        sync_denied
+            .stderr
+            .contains("agents cannot sync secrets to Dokploy"),
+        "{}",
+        sync_denied.stderr
+    );
+
+    // Relax [agents] policy: allow production, hooks, and break-glass, while keeping edit/rotate blocked.
+    let base_config = repo.read("secrets/config.toml");
+    let relaxed = format!(
+        "{base_config}\n[agents]\nlevels = [\"dev\", \"production\"]\nallow = [\"hooks\"]\nallow_break_glass = true\n"
+    );
+    std::fs::write(repo.path("secrets/config.toml"), &relaxed).unwrap();
+
+    assert_eq!(repo.value("production/api", "P", &agent).stdout, "prod-val");
+
+    let hook = repo.run_env(&["install-hook"], "", &agent);
+    assert!(hook.ok(), "{}{}", hook.stdout, hook.stderr);
+
+    // Break-glass key now works when allow_break_glass = true.
+    let bg = repo.path(".age/bg.txt");
+    std::fs::create_dir_all(bg.parent().unwrap()).unwrap();
+    std::fs::write(&bg, &repo.break_glass.private).unwrap();
+    let bg_agent = [
+        ("AI_AGENT", "1"),
+        ("KEYKO_BREAK_GLASS_KEY_FILE", bg.to_str().unwrap()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    assert_eq!(
+        repo.value("production/api", "P", &bg_agent).stdout,
+        "prod-val"
+    );
+
+    // Capabilities not listed in `allow` remain blocked, and personal key upgrade stays blocked.
+    let edit_denied = repo.run_env(&["edit", "dev"], "", &agent);
+    assert!(!edit_denied.ok());
+    assert!(
+        edit_denied
+            .stderr
+            .contains("agents cannot open decrypted files"),
+        "{}",
+        edit_denied.stderr
+    );
+    let upgrade_denied = repo.run_env(&["keygen", "--upgrade"], "", &agent);
+    assert!(!upgrade_denied.ok());
+    assert!(
+        upgrade_denied
+            .stderr
+            .contains("agents cannot upgrade personal keys"),
+        "{}",
+        upgrade_denied.stderr
+    );
+
+    // Wildcard levels = ["*"] opens everything and updates whoami notice.
+    let wildcard = format!("{base_config}\n[agents]\nlevels = [\"*\"]\n");
+    std::fs::write(repo.path("secrets/config.toml"), &wildcard).unwrap();
+    let who = repo.run_env(&["whoami"], "", &agent);
+    assert!(who.ok(), "{}", who.stderr);
+    assert!(
+        who.stdout
+            .contains("(in agent mode keyko only requests: all levels)"),
+        "{}",
+        who.stdout
     );
 }

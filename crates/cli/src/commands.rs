@@ -12,7 +12,7 @@ use keyko_core::{
     is_public_key, key_env_var, short_public_key, valid_name,
 };
 
-use crate::config::{AppKind, Config, Project};
+use crate::config::{AgentCapability, AppKind, Config, Project};
 use crate::dokploy::Dokploy;
 use crate::keys::{
     KeyEnv, KeyFile, Keys, parse_key_pairs, personal_key_file, pub_sidecar, read_new_passphrase,
@@ -617,7 +617,7 @@ fn invited_as(project: &Project, public: &str) -> Option<String> {
 /// the invitee's files with the invite key, re-encrypts them for your own key with new data
 /// keys, then commits secrets/ and pushes it.
 fn accept_invite(project: Project, code: &str, no_push: bool) -> Result<()> {
-    if crate::keys::is_agent() {
+    if crate::keys::is_agent() && !project.config.agents.allows(AgentCapability::Invite) {
         return fail("agents cannot accept an invite; ask the user to run: keyko join");
     }
     let Some((private, public)) = parse_invite_code(code) else {
@@ -978,7 +978,7 @@ impl Ctx {
     }
 
     fn edit(&self, target: &str) -> Result<()> {
-        if crate::keys::is_agent() {
+        if crate::keys::is_agent() && !self.config().agents.allows(AgentCapability::Edit) {
             return fail(format!(
                 "agents cannot open decrypted files; change one value with: keyko set {} NAME",
                 shell_quote(target)
@@ -1060,6 +1060,7 @@ impl Ctx {
     }
 
     fn sync(&self, target: &str, dry_run: bool, yes: bool, deploy: bool) -> Result<()> {
+        self.refuse_agent(AgentCapability::Dokploy, "sync secrets to Dokploy")?;
         let file = self.existing(target)?;
         let show = self.project.show(&file);
         let id = self.app_of(&file)?;
@@ -1563,8 +1564,8 @@ impl Ctx {
         Ok(project)
     }
 
-    fn refuse_agent(&self, what: &str) -> Result<()> {
-        if crate::keys::is_agent() {
+    fn refuse_agent(&self, capability: AgentCapability, what: &str) -> Result<()> {
+        if crate::keys::is_agent() && !self.config().agents.allows(capability) {
             return fail(format!(
                 "agents cannot {what}; ask the user to run it: {}",
                 this_command()
@@ -1594,7 +1595,7 @@ impl Ctx {
         deploy: bool,
         yes: bool,
     ) -> Result<()> {
-        self.refuse_agent("create level keys")?;
+        self.refuse_agent(AgentCapability::Keygen, "create level keys")?;
         if !valid_name(level) {
             return fail(format!("invalid level name: {level}"));
         }
@@ -1632,7 +1633,7 @@ impl Ctx {
         deploy: bool,
         yes: bool,
     ) -> Result<()> {
-        self.refuse_agent("rotate level keys")?;
+        self.refuse_agent(AgentCapability::Rotate, "rotate level keys")?;
         if !self.config().is_shared(level) && self.config().all_levels().contains(level) {
             return fail(format!(
                 "level {level} has no shared key: people open it with their own keys. To take it \
@@ -1737,15 +1738,15 @@ impl Ctx {
         );
         if keys.agent {
             println!(
-                "(under Claude Code keyko only requests {})",
-                keyko_core::AGENT_LEVEL
+                "(in agent mode keyko only requests: {})",
+                self.config().agents.levels_summary()
             );
         }
         Ok(())
     }
 
     fn install_hook(&self, force: bool) -> Result<()> {
-        self.refuse_agent("install git hooks")?;
+        self.refuse_agent(AgentCapability::Hooks, "install git hooks")?;
         let Some(git) = Git::of(&self.project) else {
             return fail("not a git repository");
         };
@@ -1915,7 +1916,7 @@ impl Ctx {
     }
 
     fn people_add(&self, name: &str, key: Option<&str>, levels: &[String]) -> Result<()> {
-        self.refuse_agent("change who can open secrets")?;
+        self.refuse_agent(AgentCapability::People, "change who can open secrets")?;
         let Some(added) = self.add_person(name, key, levels, None, None)? else {
             return Ok(());
         };
@@ -1935,7 +1936,7 @@ impl Ctx {
         any_level: bool,
         no_push: bool,
     ) -> Result<()> {
-        self.refuse_agent("change who can open secrets")?;
+        self.refuse_agent(AgentCapability::People, "change who can open secrets")?;
         if !valid_name(name) {
             return fail(format!("invalid name {name:?}: {NAME_RULE}"));
         }
@@ -2130,7 +2131,7 @@ impl Ctx {
     }
 
     fn people_remove(&self, name: &str, levels: &[String]) -> Result<()> {
-        self.refuse_agent("change who can open secrets")?;
+        self.refuse_agent(AgentCapability::People, "change who can open secrets")?;
         let Some(person) = self.config().people.get(name).cloned() else {
             let names: Vec<&str> = self.config().people.keys().map(String::as_str).collect();
             return fail(format!(

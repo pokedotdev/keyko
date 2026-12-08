@@ -57,6 +57,73 @@ pub struct Config {
     pub branches: Vec<BranchRule>,
     #[serde(default)]
     pub dokploy: Option<Dokploy>,
+    /// Guardrails for coding agents (defaults to `dev`-only, no break-glass, no admin commands).
+    #[serde(default)]
+    pub agents: AgentsConfig,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentCapability {
+    Edit,
+    People,
+    Rotate,
+    Keygen,
+    Dokploy,
+    Hooks,
+    Invite,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentsConfig {
+    /// Levels an agent may open (default: `["dev"]`). Use `["*"]` for all levels.
+    #[serde(default = "default_agent_levels")]
+    pub levels: Vec<String>,
+    /// Extra capabilities enabled for agents (default: empty).
+    #[serde(default)]
+    pub allow: Vec<AgentCapability>,
+    /// Allow agents to use the break-glass key file `.age/key.txt` (default: false).
+    #[serde(default)]
+    pub allow_break_glass: bool,
+}
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        AgentsConfig {
+            levels: default_agent_levels(),
+            allow: Vec::new(),
+            allow_break_glass: false,
+        }
+    }
+}
+
+impl AgentsConfig {
+    pub fn allows_level(&self, level: &str) -> bool {
+        self.levels.iter().any(|l| l == "*" || l == level)
+    }
+
+    pub fn allows(&self, capability: AgentCapability) -> bool {
+        self.allow.contains(&capability)
+    }
+
+    pub fn levels_summary(&self) -> String {
+        if self.levels.iter().any(|l| l == "*") {
+            "all levels".into()
+        } else if self.levels.is_empty() {
+            "none".into()
+        } else {
+            self.levels.join(", ")
+        }
+    }
+
+    pub fn allowed_files_desc(&self) -> String {
+        match self.levels.as_slice() {
+            [] => "no".into(),
+            [single] if single != "*" => format!("{single}-level"),
+            _ => format!("levels {}", self.levels.join(", ")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -133,6 +200,10 @@ fn default_credentials() -> String {
 
 fn default_kind() -> AppKind {
     AppKind::Compose
+}
+
+fn default_agent_levels() -> Vec<String> {
+    vec![keyko_core::AGENT_LEVEL.to_string()]
 }
 
 impl Config {
@@ -234,6 +305,13 @@ impl Config {
             if !is_valid_advisory_id(id) {
                 return fail(at(format!(
                     "invalid advisory ID {id:?} in ignore_advisories"
+                )));
+            }
+        }
+        for level in &self.agents.levels {
+            if level != "*" && !valid_name(level) {
+                return fail(at(format!(
+                    "invalid level name {level:?} in [agents].levels"
                 )));
             }
         }
@@ -909,5 +987,44 @@ level = "production"
         std::fs::write(secrets.join(CONFIG_FILE), good).unwrap();
         let found = Project::try_find(&nested).unwrap().unwrap();
         assert_eq!(found.root, dir.path());
+    }
+
+    #[test]
+    fn validates_agents_config() {
+        let pq = keyko_core::generate_key().1;
+        let base = format!(
+            "project = \"a\"\n[levels]\ndev = \"{pq}\"\n[[files]]\npath = \"*\"\nlevel = \"dev\"\n"
+        );
+        let default_cfg = Config::parse(&base).unwrap();
+        assert_eq!(default_cfg.agents.levels, vec!["dev"]);
+        assert!(default_cfg.agents.allow.is_empty());
+        assert!(!default_cfg.agents.allow_break_glass);
+        assert!(default_cfg.agents.allows_level("dev"));
+        assert!(!default_cfg.agents.allows_level("production"));
+
+        let custom = format!(
+            "{base}[agents]\nlevels = [\"dev\", \"staging\"]\nallow = [\"edit\", \"dokploy\", \"hooks\"]\nallow_break_glass = true\n"
+        );
+        let parsed = Config::parse(&custom).unwrap();
+        assert!(parsed.agents.allows_level("dev"));
+        assert!(parsed.agents.allows_level("staging"));
+        assert!(!parsed.agents.allows_level("production"));
+        assert!(parsed.agents.allows(AgentCapability::Edit));
+        assert!(parsed.agents.allows(AgentCapability::Dokploy));
+        assert!(parsed.agents.allows(AgentCapability::Hooks));
+        assert!(!parsed.agents.allows(AgentCapability::People));
+        assert!(parsed.agents.allow_break_glass);
+
+        let wildcard = format!("{base}[agents]\nlevels = [\"*\"]\n");
+        let parsed = Config::parse(&wildcard).unwrap();
+        assert!(parsed.agents.allows_level("production"));
+        assert_eq!(parsed.agents.levels_summary(), "all levels");
+
+        let bad_level = format!("{base}[agents]\nlevels = [\"Bad_Level\"]\n");
+        let err = Config::parse(&bad_level).unwrap_err();
+        assert!(err.contains("[agents].levels"), "{err}");
+
+        let bad_cap = format!("{base}[agents]\nallow = [\"everything\"]\n");
+        assert!(Config::parse(&bad_cap).is_err());
     }
 }

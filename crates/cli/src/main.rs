@@ -41,8 +41,9 @@ pub fn info(message: &str) {
 ///
 /// Keys: SOPS_AGE_KEY or SOPS_AGE_KEY_FILE when set (CI, Cloudflare Pages); else your own key
 /// (~/.config/keyko/key.txt) for the levels [people] gives you, and the level keys the key
-/// server gives you for the rest, kept in memory; else the break-glass key file. Under Claude
-/// Code (CLAUDECODE=1) only the dev level is ever opened.
+/// server gives you for the rest, kept in memory; else the break-glass key file. Under coding
+/// agents (KEYKO_AGENT, AI_AGENT, CLAUDECODE, CODEX_CI, etc.) only dev is opened by default,
+/// configurable via [agents] in secrets/config.toml.
 #[derive(Parser)]
 #[command(version, about, long_about)]
 struct Cli {
