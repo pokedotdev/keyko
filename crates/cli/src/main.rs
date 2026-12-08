@@ -174,7 +174,7 @@ enum Cmd {
         #[arg(long, conflicts_with_all = ["level", "deploy", "yes", "upgrade", "lock", "passphrase"])]
         unlock: bool,
         /// Protect a newly created break-glass key file with a passphrase.
-        #[arg(long, conflicts_with_all = ["level", "upgrade", "lock", "unlock"])]
+        #[arg(long, conflicts_with_all = ["level", "deploy", "yes", "upgrade", "lock", "unlock"])]
         passphrase: bool,
     },
     /// Replace a level's key: new key pair, files re-encrypted with new data keys.

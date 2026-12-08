@@ -1716,19 +1716,45 @@ impl Ctx {
         );
         std::fs::create_dir_all(&hooks_dir)
             .map_err(|e| format!("cannot create {}: {e}", hooks_dir.display()))?;
+        let top = PathBuf::from(git.run(&["rev-parse", "--show-toplevel"])?.trim());
+        let top_canon = top.canonicalize().unwrap_or(top);
+        let proj_canon = self
+            .project
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.project.root.clone());
+        let rel_project = proj_canon
+            .strip_prefix(&top_canon)
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| {
+                p.components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            });
+        let secrets_pathspec = match &rel_project {
+            Some(rel) => format!("{rel}/secrets/"),
+            None => "secrets/".to_string(),
+        };
+        let quoted_pathspec = shell_quote(&secrets_pathspec);
+        let cd_line = match &rel_project {
+            Some(rel) => format!("  cd {}\n", shell_quote(rel)),
+            None => String::new(),
+        };
         const MARKER: &str = "# keyko pre-commit hook";
         let hook = hooks_dir.join("pre-commit");
         if hook.exists() && !force {
             let existing = read(&hook)?;
             if !existing.contains(MARKER) {
                 return fail(format!(
-                    "{} already exists and was not created by keyko; pass --force to replace it, or add:\n\n  if git diff --cached --name-only -- secrets/ | grep -q .; then\n    keyko check\n  fi",
+                    "{} already exists and was not created by keyko; pass --force to replace it, or add:\n\n  if git diff --cached --name-only -- {quoted_pathspec} | grep -q .; then\n{cd_line}    keyko check\n  fi",
                     hook.display()
                 ));
             }
         }
         let script = format!(
-            "#!/bin/sh\n{MARKER}\nset -e\nif git diff --cached --name-only -- secrets/ | grep -q .; then\n  keyko check\nfi\n"
+            "#!/bin/sh\n{MARKER}\nset -e\nif git diff --cached --name-only -- {quoted_pathspec} | grep -q .; then\n  repo_root=\"$(pwd)\"\n{cd_line}  if command -v keyko >/dev/null 2>&1; then\n    exec keyko check\n  elif [ -x ./node_modules/.bin/keyko ]; then\n    exec ./node_modules/.bin/keyko check\n  elif [ -x \"$repo_root/node_modules/.bin/keyko\" ]; then\n    exec \"$repo_root/node_modules/.bin/keyko\" check\n  elif command -v pnpm >/dev/null 2>&1 && {{ [ -f pnpm-lock.yaml ] || [ -f \"$repo_root/pnpm-lock.yaml\" ]; }}; then\n    exec pnpm exec keyko check\n  elif command -v npx >/dev/null 2>&1; then\n    exec npx --no-install keyko check\n  else\n    echo \"keyko: cannot find keyko binary for pre-commit check\" >&2\n    exit 1\n  fi\nfi\n"
         );
         use std::os::unix::fs::PermissionsExt;
         let mut tmp = tempfile::Builder::new()

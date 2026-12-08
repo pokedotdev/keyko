@@ -3319,3 +3319,63 @@ fn audit_warns_on_permissive_break_glass_key_file() {
             .ok()
     );
 }
+
+#[test]
+fn install_hook_works_in_subdirectory_and_keygen_rejects_conflicting_flags() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    let subdir = repo.path("apps/web");
+    let sub_secrets = subdir.join("secrets");
+    std::fs::create_dir_all(&sub_secrets).unwrap();
+    std::fs::write(sub_secrets.join("config.toml"), repo.config("")).unwrap();
+    // Remove root secrets/ so Project::find inside apps/web resolves to apps/web/secrets/.
+    std::fs::remove_dir_all(repo.path("secrets")).unwrap();
+
+    assert!(repo.run_in(&subdir, &["set", "dev", "A"], "1", &[]).ok());
+    let install = repo.run_in(&subdir, &["install-hook"], "", &[]);
+    assert!(install.ok(), "{}", install.stderr);
+    let hook = std::fs::read_to_string(repo.path(".git/hooks/pre-commit")).unwrap();
+    assert!(hook.contains("apps/web/secrets/"), "{hook}");
+    assert!(hook.contains("cd apps/web"), "{hook}");
+
+    let bin_dir = Path::new(env!("CARGO_BIN_EXE_keyko")).parent().unwrap();
+    let path = std::env::join_paths(std::iter::once(bin_dir.to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+    let run_git = |args: &[&str]| -> Run {
+        Command::new("git")
+            .args(args)
+            .current_dir(&repo.root)
+            .envs(GIT_ENV)
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+            .into()
+    };
+
+    std::fs::write(sub_secrets.join("leak.env"), "SECRET=plain\n").unwrap();
+    assert!(run_git(&["add", "apps/web/secrets"]).ok());
+    let blocked = run_git(&["commit", "-q", "-m", "leak"]);
+    assert!(!blocked.ok(), "{}", blocked.all());
+    assert!(
+        blocked.stderr.contains("is not encrypted with sops"),
+        "{}",
+        blocked.stderr
+    );
+
+    std::fs::remove_file(sub_secrets.join("leak.env")).unwrap();
+    assert!(run_git(&["add", "-A", "apps/web/secrets"]).ok());
+    let passed = run_git(&["commit", "-q", "-m", "ok"]);
+    assert!(passed.ok(), "{}", passed.all());
+
+    let conflict = repo.run(&["keygen", "--passphrase", "--deploy"]);
+    assert!(!conflict.ok());
+    assert!(
+        conflict.stderr.contains("cannot be used with"),
+        "{}",
+        conflict.stderr
+    );
+}
