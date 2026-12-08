@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 use crate::commands::{CheckSeverity, inspect_project};
 use crate::config::{Project, is_valid_advisory_id};
 use crate::http::{audit_agent, validate_https_url};
-use crate::keys::{parse_key_pairs, personal_key_file, pub_sidecar, shell_quote};
+use crate::keys::{Keys, parse_key_pairs, personal_key_file, pub_sidecar, shell_quote};
 use crate::sops::{DetectedSops, MIN_SOPS_VERSION, SOPS_VERSION, detect_sops};
 use crate::{Result, fail};
 
@@ -257,10 +257,44 @@ pub fn run(cwd: &Path, opts: AuditOptions) -> Result<()> {
     let sops_source = sops_info.as_ref().map(|s| s.source.to_string());
 
     // Local hygiene checks (100% offline, never prompt for passphrases).
-    inspect_personal_key(&personal_key_file(), &mut findings);
+    if age_ver.is_none() {
+        findings.push(FindingReport {
+            severity: Severity::Info,
+            category: "version",
+            message: "could not determine compiled age crate version; skipped age OSV check".into(),
+            remediation: None,
+        });
+    }
+    let personal_path = personal_key_file();
+    inspect_key_file(
+        &personal_path,
+        "personal key",
+        "personal_key",
+        true,
+        "keyko keygen --upgrade".into(),
+        "keyko keygen --lock".into(),
+        &mut findings,
+    );
     match project_result {
         Ok(Some(project)) => {
             ignore_advisories.extend(project.config.ignore_advisories.iter().cloned());
+            let bg_path = Keys::new(&project).break_glass_file();
+            let same_path = bg_path == personal_path
+                || (bg_path.canonicalize().ok().is_some()
+                    && bg_path.canonicalize().ok() == personal_path.canonicalize().ok());
+            if !same_path && std::fs::symlink_metadata(&bg_path).is_ok() {
+                let quoted_bg = shell_quote(&bg_path.display().to_string());
+                inspect_key_file(
+                    &bg_path,
+                    "break-glass key",
+                    "break_glass_key",
+                    false,
+                    "generate a new PQ key with keyko keygen --out ... and run keyko rekey --rotate"
+                        .into(),
+                    format!("keyko keygen --lock --out {quoted_bg}"),
+                    &mut findings,
+                );
+            }
             match inspect_project(&project, false) {
                 Ok(project_findings) => {
                     for f in project_findings {
@@ -342,8 +376,17 @@ pub fn run(cwd: &Path, opts: AuditOptions) -> Result<()> {
     // Classify advisories (Option B) and check versions.
     let mut advisories = Vec::with_capacity(remote.advisories.len());
     for adv in remote.advisories {
-        let ignored = ignore_advisories.contains(&adv.id)
+        let matches_ignore = ignore_advisories.contains(&adv.id)
             || adv.aliases.iter().any(|a| ignore_advisories.contains(a));
+        let ignored = adv.upstream && matches_ignore;
+        if !adv.upstream && matches_ignore {
+            findings.push(FindingReport {
+                severity: Severity::Warning,
+                category: "advisory",
+                message: format!("ignore_advisories cannot silence keyko advisory {}", adv.id),
+                remediation: Some("remove it from ignore_advisories in secrets/config.toml".into()),
+            });
+        }
         let (severity, finding) = classify_advisory(&adv, ignored);
         findings.push(finding);
         advisories.push(AdvisoryReport {
@@ -436,7 +479,7 @@ fn classify_advisory(adv: &CachedAdvisory, ignored: bool) -> (Severity, FindingR
     } else {
         format!(" (fixed in: {})", adv.fixed.join(", "))
     };
-    if ignored {
+    if ignored && adv.upstream {
         return (
             Severity::Info,
             FindingReport {
@@ -681,6 +724,20 @@ fn build_query_specs(
             version: sops.version.clone(),
             upstream: true,
         });
+        if sops.parsed < (3, 8, 0) {
+            let legacy_module = if sops.parsed.0 >= 2 {
+                format!("go.mozilla.org/sops/v{}", sops.parsed.0)
+            } else {
+                "go.mozilla.org/sops".into()
+            };
+            specs.push(QuerySpec {
+                component: "sops",
+                ecosystem: "Go",
+                package: legacy_module,
+                version: sops.version.clone(),
+                upstream: true,
+            });
+        }
     }
     specs
 }
@@ -893,7 +950,7 @@ fn extract_fixed_versions(affected: &[OsvAffected], specs: &[&QuerySpec]) -> Vec
                         if !matching.contains(&clean) {
                             matching.push(clean);
                         }
-                    } else if !fallback.contains(&clean) {
+                    } else if entry.package.is_none() && !fallback.contains(&clean) {
                         fallback.push(clean);
                     }
                 }
@@ -1045,6 +1102,13 @@ pub(crate) fn parse_release_tag_location(location: &str) -> Option<String> {
     Some(format!("{major}.{minor}.{patch}"))
 }
 
+fn is_hidden_bidi_or_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+    )
+}
+
 pub(crate) fn sanitize_terminal(input: &str) -> String {
     let mut stripped = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -1078,6 +1142,9 @@ pub(crate) fn sanitize_terminal(input: &str) -> String {
             }
             continue;
         }
+        if is_hidden_bidi_or_format(c) {
+            continue;
+        }
         if c.is_control() {
             stripped.push(' ');
         } else {
@@ -1096,21 +1163,31 @@ pub(crate) fn sanitize_terminal(input: &str) -> String {
     }
 }
 
-fn inspect_personal_key(path: &Path, findings: &mut Vec<FindingReport>) {
+fn inspect_key_file(
+    path: &Path,
+    label: &str,
+    category: &'static str,
+    emit_missing_info: bool,
+    upgrade_fix: String,
+    lock_fix: String,
+    findings: &mut Vec<FindingReport>,
+) {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            findings.push(FindingReport {
-                severity: Severity::Info,
-                category: "personal_key",
-                message: format!("no personal key at {}", path.display()),
-                remediation: None,
-            });
+            if emit_missing_info {
+                findings.push(FindingReport {
+                    severity: Severity::Info,
+                    category,
+                    message: format!("no {label} at {}", path.display()),
+                    remediation: None,
+                });
+            }
             return;
         }
         Err(e) => {
             findings.push(FindingReport {
                 severity: Severity::Warning,
-                category: "personal_key",
+                category,
                 message: format!("cannot inspect {}: {e}", path.display()),
                 remediation: None,
             });
@@ -1126,7 +1203,7 @@ fn inspect_personal_key(path: &Path, findings: &mut Vec<FindingReport>) {
         if mode & 0o077 != 0 {
             findings.push(FindingReport {
                 severity: Severity::Warning,
-                category: "personal_key",
+                category,
                 message: format!(
                     "{} has permissions {:04o}; private keys should be 0600",
                     path.display(),
@@ -1145,7 +1222,7 @@ fn inspect_personal_key(path: &Path, findings: &mut Vec<FindingReport>) {
         Err(e) => {
             findings.push(FindingReport {
                 severity: Severity::Warning,
-                category: "personal_key",
+                category,
                 message: format!("cannot read {}: {e}", path.display()),
                 remediation: None,
             });
@@ -1169,9 +1246,9 @@ fn inspect_personal_key(path: &Path, findings: &mut Vec<FindingReport>) {
         if public_keys.is_empty() {
             findings.push(FindingReport {
                 severity: Severity::Info,
-                category: "personal_key",
+                category,
                 message: format!(
-                    "personal key {} is passphrase-protected (no .pub sidecar to check key type)",
+                    "{label} {} is passphrase-protected (no .pub sidecar to check key type)",
                     path.display()
                 ),
                 remediation: None,
@@ -1179,19 +1256,19 @@ fn inspect_personal_key(path: &Path, findings: &mut Vec<FindingReport>) {
         } else if !public_keys.iter().any(|k| is_pq_public_key(k)) {
             findings.push(FindingReport {
                 severity: Severity::Warning,
-                category: "personal_key",
+                category,
                 message: format!(
-                    "personal key {} is passphrase-protected, but uses legacy X25519",
+                    "{label} {} is passphrase-protected, but uses legacy X25519",
                     path.display()
                 ),
-                remediation: Some("keyko keygen --upgrade".into()),
+                remediation: Some(upgrade_fix),
             });
         } else {
             findings.push(FindingReport {
                 severity: Severity::Info,
-                category: "personal_key",
+                category,
                 message: format!(
-                    "personal key {} is passphrase-protected and post-quantum hybrid",
+                    "{label} {} is passphrase-protected and post-quantum hybrid",
                     path.display()
                 ),
                 remediation: None,
@@ -1205,31 +1282,31 @@ fn inspect_personal_key(path: &Path, findings: &mut Vec<FindingReport>) {
     if public.is_empty() {
         findings.push(FindingReport {
             severity: Severity::Warning,
-            category: "personal_key",
+            category,
             message: format!("{} holds no valid age key", path.display()),
-            remediation: Some("keyko join".into()),
+            remediation: None,
         });
         return;
     }
     if !public.iter().any(|k| is_pq_public_key(k)) {
         findings.push(FindingReport {
             severity: Severity::Warning,
-            category: "personal_key",
+            category,
             message: format!(
-                "personal key {} uses legacy X25519; upgrade to post-quantum hybrid",
+                "{label} {} uses legacy X25519; upgrade to post-quantum hybrid",
                 path.display()
             ),
-            remediation: Some("keyko keygen --upgrade".into()),
+            remediation: Some(upgrade_fix),
         });
     }
     findings.push(FindingReport {
         severity: Severity::Info,
-        category: "personal_key",
+        category,
         message: format!(
-            "personal key {} is unencrypted on disk; consider locking it with a passphrase",
+            "{label} {} is unencrypted on disk; consider locking it with a passphrase",
             path.display()
         ),
-        remediation: Some("keyko keygen --lock".into()),
+        remediation: Some(lock_fix),
     });
 }
 
@@ -1252,13 +1329,59 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn sanitize_cached_advisory(adv: CachedAdvisory) -> Option<CachedAdvisory> {
+    let id = sanitize_terminal(&adv.id);
+    if !is_valid_advisory_id(&id) {
+        return None;
+    }
+    let component = sanitize_terminal(&adv.component);
+    if component.is_empty() {
+        return None;
+    }
+    let aliases = adv
+        .aliases
+        .into_iter()
+        .map(|a| sanitize_terminal(&a))
+        .filter(|a| !a.is_empty() && a != &id)
+        .collect();
+    let fixed = adv
+        .fixed
+        .into_iter()
+        .map(|f| sanitize_terminal(&f))
+        .filter(|f| !f.is_empty())
+        .collect();
+    let clean_url = sanitize_terminal(&adv.url);
+    let url = if (clean_url.starts_with("https://") || clean_url.starts_with("http://"))
+        && !clean_url.contains(char::is_whitespace)
+    {
+        clean_url
+    } else {
+        format!("https://osv.dev/vulnerability/{id}")
+    };
+    let summary = sanitize_terminal(&adv.summary);
+    let summary = if summary.is_empty() {
+        "No summary provided".into()
+    } else {
+        summary
+    };
+    Some(CachedAdvisory {
+        id,
+        aliases,
+        component,
+        upstream: adv.upstream,
+        summary,
+        fixed,
+        url,
+    })
+}
+
 fn read_cache(path: &Path, key: &CacheKey<'_>, now: u64) -> Option<AuditCache> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > MAX_AUDIT_BODY {
         return None;
     }
     let text = std::fs::read_to_string(path).ok()?;
-    let cache: AuditCache = serde_json::from_str(&text).ok()?;
+    let mut cache: AuditCache = serde_json::from_str(&text).ok()?;
     if cache.schema_version != CACHE_SCHEMA_VERSION {
         return None;
     }
@@ -1273,6 +1396,17 @@ fn read_cache(path: &Path, key: &CacheKey<'_>, now: u64) -> Option<AuditCache> {
     if now < cache.fetched_at || now - cache.fetched_at >= CACHE_TTL_SECS {
         return None;
     }
+    cache.advisories = cache
+        .advisories
+        .into_iter()
+        .filter_map(sanitize_cached_advisory)
+        .collect();
+    cache.latest_keyko = cache
+        .latest_keyko
+        .and_then(|v| parse_semver(&v).map(|(a, b, c)| format!("{a}.{b}.{c}")));
+    cache.latest_sops = cache
+        .latest_sops
+        .and_then(|v| parse_semver(&v).map(|(a, b, c)| format!("{a}.{b}.{c}")));
     Some(cache)
 }
 
@@ -1363,9 +1497,13 @@ fn print_human(report: &AuditReport) {
         }
         println!("\n{title}:");
         for f in group {
-            println!("  - [{}] {}", f.category, f.message);
+            println!(
+                "  - [{}] {}",
+                sanitize_terminal(f.category),
+                sanitize_terminal(&f.message)
+            );
             if let Some(rem) = &f.remediation {
-                println!("    fix: {rem}");
+                println!("    fix: {}", sanitize_terminal(rem));
             }
         }
     };
@@ -1412,8 +1550,8 @@ mod tests {
 
     #[test]
     fn sanitizes_terminal_escape_sequences_and_controls() {
-        let dirty = "\x1b[31mCRITICAL\x1b[0m\x1b]2;evil-title\x07\nline2\t\r\n  done\x00!";
-        assert_eq!(sanitize_terminal(dirty), "CRITICAL line2 done !");
+        let dirty = "\x1b[31mCRITICAL\x1b[0m\x1b]2;evil-title\x07\u{202E}bidi\u{2066}\nline2\t\r\n  done\x00!";
+        assert_eq!(sanitize_terminal(dirty), "CRITICALbidi line2 done !");
 
         let osc_st = "ok \x1b]8;;https://evil\x1b\\link\x1b]8;;\x1b\\ text";
         assert_eq!(sanitize_terminal(osc_st), "ok link text");
@@ -1506,6 +1644,40 @@ mod tests {
                 .unwrap()
                 .contains("rotation")
         );
+        // Even if `ignored = true` were passed for a non-upstream advisory, classify_advisory
+        // still treats it as Error.
+        let (sev_keyko_forced, _) = classify_advisory(&keyko_adv, true);
+        assert_eq!(sev_keyko_forced, Severity::Error);
+    }
+
+    #[test]
+    fn queries_legacy_mozilla_module_for_old_sops() {
+        let old = DetectedSops {
+            version: "3.7.0".into(),
+            parsed: (3, 7, 0),
+            path: None,
+            source: "PATH",
+        };
+        let specs = build_query_specs("0.4.1", Some("0.13.0"), Some(&old));
+        assert!(
+            specs
+                .iter()
+                .any(|s| s.package == "github.com/getsops/sops/v3")
+        );
+        assert!(specs.iter().any(|s| s.package == "go.mozilla.org/sops/v3"));
+
+        let modern = DetectedSops {
+            version: "3.13.3".into(),
+            parsed: (3, 13, 3),
+            path: None,
+            source: "PATH",
+        };
+        let modern_specs = build_query_specs("0.4.1", Some("0.13.0"), Some(&modern));
+        assert!(
+            !modern_specs
+                .iter()
+                .any(|s| s.package.starts_with("go.mozilla.org"))
+        );
     }
 
     #[test]
@@ -1537,6 +1709,19 @@ mod tests {
             extract_fixed_versions(&vuln.affected, &[&spec]),
             vec!["3.14.0"]
         );
+
+        // Unrelated named package fixed versions must never leak when target has none.
+        let unrelated_only: OsvVuln = serde_json::from_str(
+            r#"{
+                "id": "GO-2026-0002",
+                "affected": [{
+                    "package": {"ecosystem": "Go", "name": "github.com/other/pkg"},
+                    "ranges": [{"events": [{"fixed": "9.9.9"}]}]
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert!(extract_fixed_versions(&unrelated_only.affected, &[&spec]).is_empty());
     }
 
     #[test]
@@ -1584,5 +1769,31 @@ mod tests {
         std::os::unix::fs::symlink(&path, &symlink_path).unwrap();
         assert!(read_cache(&symlink_path, &key, 1_000_100).is_none());
         write_cache(&symlink_path, &entry).unwrap();
+
+        // Tampered strings in cache are re-sanitized on read.
+        let dirty_path = dir.path().join("dirty-cache.json");
+        let dirty_entry = AuditCache {
+            advisories: vec![CachedAdvisory {
+                id: "GHSA-test-1".into(),
+                aliases: vec!["\x1b[31mCVE-1\x1b[0m".into()],
+                component: "sops".into(),
+                upstream: true,
+                summary: "\x1b[31mbad\x1b[0m\u{202E}msg".into(),
+                fixed: vec!["3.14.0\x07".into()],
+                url: "javascript:alert(1)".into(),
+            }],
+            latest_keyko: Some("0.5.0\x1b[31m".into()),
+            ..entry
+        };
+        write_cache(&dirty_path, &dirty_entry).unwrap();
+        let cleaned = read_cache(&dirty_path, &key, 1_000_100).unwrap();
+        assert_eq!(cleaned.advisories[0].aliases, vec!["CVE-1"]);
+        assert_eq!(cleaned.advisories[0].summary, "badmsg");
+        assert_eq!(cleaned.advisories[0].fixed, vec!["3.14.0"]);
+        assert_eq!(
+            cleaned.advisories[0].url,
+            "https://osv.dev/vulnerability/GHSA-test-1"
+        );
+        assert_eq!(cleaned.latest_keyko, None);
     }
 }

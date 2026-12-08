@@ -5,11 +5,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn find_cargo_lock(manifest_dir: &Path) -> Option<PathBuf> {
-    manifest_dir
-        .ancestors()
-        .take(5)
-        .map(|dir| dir.join("Cargo.lock"))
-        .find(|p| p.is_file())
+    [
+        manifest_dir.join("Cargo.lock"),
+        manifest_dir.join("../..").join("Cargo.lock"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
 }
 
 fn unquote(raw: &str) -> &str {

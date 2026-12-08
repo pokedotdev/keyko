@@ -2766,6 +2766,29 @@ fn audit_reports_keyko_advisory_as_error_and_sanitizes_output() {
     assert_eq!(parsed["advisories"][0]["upstream"], false);
     assert_eq!(parsed["advisories"][0]["severity"], "error");
     assert_eq!(parsed["advisories"][0]["summary"], "Evil ANSI Line2");
+
+    // ignore_advisories must never silence keyko's own advisories.
+    std::fs::write(
+        repo.path("secrets/config.toml"),
+        format!(
+            "ignore_advisories = [\"GHSA-test-keyko-1\"]\n{}",
+            repo.config("")
+        ),
+    )
+    .unwrap();
+    let still_fails = repo.run_env(&["audit", "--json"], "", &env);
+    assert!(!still_fails.ok(), "{}", still_fails.stdout);
+    let parsed: Value = serde_json::from_str(&still_fails.stdout).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["advisories"][0]["ignored"], false);
+    assert_eq!(parsed["advisories"][0]["severity"], "error");
+    assert!(
+        still_fails
+            .stdout
+            .contains("ignore_advisories cannot silence keyko advisory"),
+        "{}",
+        still_fails.stdout
+    );
 }
 
 #[test]
@@ -3254,5 +3277,45 @@ fn refuses_plain_http_dokploy_outside_loopback() {
         r.stderr.contains("refusing plain HTTP Dokploy"),
         "{}",
         r.stderr
+    );
+}
+
+#[test]
+fn audit_warns_on_permissive_break_glass_key_file() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    repo.set("dev", "A", "1");
+    let bg_file = key_file(&repo, "break-glass", &repo.break_glass);
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&bg_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let r = repo.run_env(
+        &["audit", "--offline", "--json"],
+        "",
+        &[("KEYKO_BREAK_GLASS_KEY_FILE", bg_file.as_str())],
+    );
+    assert!(r.ok(), "{}{}", r.stdout, r.stderr);
+    let parsed: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert!(
+        parsed["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["category"] == "break_glass_key"
+                && f["severity"] == "warning"
+                && f["message"].as_str().is_some_and(|m| m.contains("0644"))),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        !repo
+            .run_env(
+                &["audit", "--offline", "--strict"],
+                "",
+                &[("KEYKO_BREAK_GLASS_KEY_FILE", bg_file.as_str())],
+            )
+            .ok()
     );
 }
