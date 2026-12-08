@@ -41,7 +41,6 @@ pub struct Sops {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct DetectedSops {
     pub version: String,
     pub parsed: (u32, u32, u32),
@@ -50,7 +49,6 @@ pub struct DetectedSops {
 }
 
 /// Inspects which `sops` binary and version keyko would use without downloading or printing.
-#[allow(dead_code)]
 pub fn detect_sops(project_root: Option<&Path>) -> Option<DetectedSops> {
     let keyko_sops = std::env::var_os("KEYKO_SOPS")
         .filter(|v| !v.is_empty())
@@ -59,7 +57,6 @@ pub fn detect_sops(project_root: Option<&Path>) -> Option<DetectedSops> {
     detect_sops_with(keyko_sops, path_env.as_deref(), project_root)
 }
 
-#[allow(dead_code)]
 fn detect_sops_with(
     keyko_sops: Option<PathBuf>,
     path_env: Option<&std::ffi::OsStr>,

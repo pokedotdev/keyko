@@ -34,6 +34,22 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
         Cmd::Keygen {
             unlock: true, out, ..
         } => return keygen_unlock(out),
+        Cmd::Audit {
+            offline,
+            json,
+            strict,
+            no_cache,
+        } => {
+            return crate::audit::run(
+                &cwd,
+                crate::audit::AuditOptions {
+                    offline,
+                    json,
+                    strict,
+                    no_cache,
+                },
+            );
+        }
         other => other,
     };
     let ctx = Ctx {
@@ -44,7 +60,8 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
         | Cmd::Join { .. }
         | Cmd::Keygen { upgrade: true, .. }
         | Cmd::Keygen { lock: true, .. }
-        | Cmd::Keygen { unlock: true, .. } => {
+        | Cmd::Keygen { unlock: true, .. }
+        | Cmd::Audit { .. } => {
             unreachable!("handled above")
         }
         Cmd::People { full, cmd } => ctx.people(cmd.unwrap_or(PeopleCmd::List { full }), full),
@@ -2302,7 +2319,6 @@ pub(crate) enum CheckSeverity {
 pub(crate) struct CheckFinding {
     pub severity: CheckSeverity,
     pub message: String,
-    #[allow(dead_code)]
     pub remediation: Option<String>,
 }
 

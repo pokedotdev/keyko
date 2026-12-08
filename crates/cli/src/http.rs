@@ -60,7 +60,6 @@ pub fn agent() -> ureq::Agent {
 }
 
 /// HTTP client for `keyko audit` (public endpoints, short timeouts, explicit redirect inspection).
-#[allow(dead_code)]
 pub fn audit_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)

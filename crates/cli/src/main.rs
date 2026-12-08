@@ -2,6 +2,7 @@
 //! with their own key or with level keys from a key server on the tailnet. No subcommand prints a
 //! secret value.
 
+mod audit;
 mod commands;
 mod config;
 mod dns;
@@ -196,6 +197,21 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Check known vulnerabilities (OSV.dev), available updates, and local cryptographic hygiene.
+    Audit {
+        /// Skip network checks (OSV.dev and GitHub Releases) and run local hygiene checks only.
+        #[arg(long)]
+        offline: bool,
+        /// Print a machine-readable JSON report to stdout.
+        #[arg(long)]
+        json: bool,
+        /// Treat warnings (upstream advisories, legacy keys, outdated versions, aged secrets) as failures.
+        #[arg(long)]
+        strict: bool,
+        /// Bypass the 1-hour local advisory and release cache.
+        #[arg(long)]
+        no_cache: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -262,7 +278,9 @@ fn main() {
     adopt_old_env_names();
     let cli = Cli::parse();
     if let Err(message) = commands::dispatch(cli.command) {
-        eprintln!("keyko: {message}");
+        if !message.is_empty() {
+            eprintln!("keyko: {message}");
+        }
         std::process::exit(1);
     }
 }

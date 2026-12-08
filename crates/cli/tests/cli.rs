@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
-use fake::{Fake, Request, serve};
+use fake::{Fake, Request, serve, serve_with_headers};
 use keyko_core::{generate_key, short_public_key};
 use serde_json::{Value, json};
 
@@ -234,12 +234,14 @@ env = "preview"
             let strip = ["SOPS_", "KEYKO_", "GITHUB_", "DOKPLOY_", "CF_PAGES"]
                 .iter()
                 .any(|p| k.starts_with(p))
-                || k == "CLAUDECODE";
+                || k == "CLAUDECODE"
+                || k == "XDG_CACHE_HOME";
             if strip {
                 cmd.env_remove(k);
             }
         }
         cmd.env("KEYKO_SERVER", &self.server.url);
+        cmd.env("XDG_CACHE_HOME", self.root.join(".xdg-cache"));
         cmd.env(
             "KEYKO_BREAK_GLASS_KEY_FILE",
             self.root.join(".age/none.txt"),
@@ -2558,5 +2560,486 @@ fn installs_pre_commit_hook_that_blocks_unencrypted_secrets() {
         std::fs::read_to_string(&hook)
             .unwrap()
             .contains("# keyko pre-commit hook")
+    );
+}
+
+fn detected_sops_tag() -> String {
+    let out = Command::new("sops")
+        .args(["--version", "--disable-version-check"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let ver = text
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("3.13.3")
+        .split('-')
+        .next()
+        .unwrap();
+    format!("v{ver}")
+}
+
+fn clean_osv_mock() -> Fake {
+    serve(Box::new(|req: &Request| {
+        if req.path == "/v1/querybatch" {
+            let body: Value = serde_json::from_str(&req.body).unwrap();
+            let queries = body["queries"].as_array().unwrap();
+            let names: Vec<&str> = queries
+                .iter()
+                .map(|q| q["package"]["name"].as_str().unwrap())
+                .collect();
+            assert!(names.contains(&"keyko"), "{names:?}");
+            assert!(names.contains(&"keyko-core"), "{names:?}");
+            assert!(names.contains(&"@pokedotdev/keyko"), "{names:?}");
+            assert!(names.contains(&"age"), "{names:?}");
+            assert!(
+                names
+                    .iter()
+                    .any(|n| n.starts_with("github.com/getsops/sops")),
+                "{names:?}"
+            );
+            let empty: Vec<Value> = vec![json!({}); queries.len()];
+            (200, json!({"results": empty}).to_string())
+        } else {
+            (404, "{}".into())
+        }
+    }))
+}
+
+fn current_github_mock(keyko_tag: String, sops_tag: String) -> Fake {
+    serve_with_headers(Box::new(move |req: &Request| match req.path.as_str() {
+        "/pokedotdev/keyko/releases/latest" => (
+            302,
+            vec![(
+                "Location".into(),
+                format!("https://github.com/pokedotdev/keyko/releases/tag/{keyko_tag}"),
+            )],
+            String::new(),
+        ),
+        "/getsops/sops/releases/latest" => (
+            302,
+            vec![(
+                "Location".into(),
+                format!("https://github.com/getsops/sops/releases/tag/{sops_tag}"),
+            )],
+            String::new(),
+        ),
+        _ => (404, Vec::new(), String::new()),
+    }))
+}
+
+#[test]
+fn audit_clean_caches_results_and_respects_no_cache() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    repo.set("dev", "A", "1");
+    let osv = clean_osv_mock();
+    let gh = current_github_mock(
+        format!("v{}", env!("CARGO_PKG_VERSION")),
+        detected_sops_tag(),
+    );
+    let env = [
+        ("KEYKO_OSV_URL", osv.url.as_str()),
+        ("KEYKO_GITHUB_URL", gh.url.as_str()),
+    ];
+
+    let first = repo.run_env(&["audit"], "", &env);
+    assert!(first.ok(), "{}{}", first.stdout, first.stderr);
+    assert!(first.stdout.contains("keyko audit ("), "{}", first.stdout);
+    assert!(
+        first.stdout.contains("OK: 0 error(s), 0 warning(s)"),
+        "{}",
+        first.stdout
+    );
+    assert_eq!(osv.requests.lock().unwrap().len(), 1);
+    assert_eq!(gh.requests.lock().unwrap().len(), 2);
+
+    let cache_file = repo.path(".xdg-cache/keyko/audit-cache.json");
+    assert!(cache_file.is_file());
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let cached = repo.run_env(&["audit", "--json"], "", &env);
+    assert!(cached.ok(), "{}{}", cached.stdout, cached.stderr);
+    let parsed: Value = serde_json::from_str(&cached.stdout).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["cached"], true);
+    assert_eq!(parsed["summary"]["errors"], 0);
+    assert_eq!(parsed["summary"]["warnings"], 0);
+    assert_eq!(osv.requests.lock().unwrap().len(), 1);
+    assert_eq!(gh.requests.lock().unwrap().len(), 2);
+
+    let fresh = repo.run_env(&["audit", "--json", "--no-cache"], "", &env);
+    assert!(fresh.ok(), "{}{}", fresh.stdout, fresh.stderr);
+    let parsed: Value = serde_json::from_str(&fresh.stdout).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["cached"], false);
+    assert_eq!(osv.requests.lock().unwrap().len(), 2);
+    assert_eq!(gh.requests.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn audit_reports_keyko_advisory_as_error_and_sanitizes_output() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    repo.set("dev", "A", "1");
+    let osv = serve(Box::new(|req: &Request| {
+        match req.path.as_str() {
+        "/v1/querybatch" => {
+            let body: Value = serde_json::from_str(&req.body).unwrap();
+            let results: Vec<Value> = body["queries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|q| {
+                    let pkg = q["package"]["name"].as_str().unwrap();
+                    if pkg == "keyko" || pkg == "@pokedotdev/keyko" {
+                        json!({"vulns": [{"id": "GHSA-test-keyko-1"}]})
+                    } else {
+                        json!({})
+                    }
+                })
+                .collect();
+            (200, json!({"results": results}).to_string())
+        }
+        "/v1/vulns/GHSA-test-keyko-1" => (
+            200,
+            json!({
+                "id": "GHSA-test-keyko-1",
+                "summary": "\x1b[31mEvil ANSI\x1b[0m\x1b]2;pwn\x07\nLine2",
+                "affected": [{
+                    "package": {"ecosystem": "Crates.io", "name": "keyko"},
+                    "ranges": [{"events": [{"introduced": "0"}, {"fixed": "0.9.0"}]}]
+                }],
+                "references": [{
+                    "type": "ADVISORY",
+                    "url": "https://github.com/pokedotdev/keyko/security/advisories/GHSA-test-keyko-1"
+                }]
+            })
+            .to_string(),
+        ),
+        _ => (404, "{}".into()),
+    }
+    }));
+    let gh = current_github_mock(
+        format!("v{}", env!("CARGO_PKG_VERSION")),
+        detected_sops_tag(),
+    );
+    let env = [
+        ("KEYKO_OSV_URL", osv.url.as_str()),
+        ("KEYKO_GITHUB_URL", gh.url.as_str()),
+    ];
+
+    let human = repo.run_env(&["audit"], "", &env);
+    assert!(!human.ok(), "{}", human.stdout);
+    assert!(
+        human.stdout.contains("GHSA-test-keyko-1"),
+        "{}",
+        human.stdout
+    );
+    assert!(human.stdout.contains("Evil ANSI Line2"), "{}", human.stdout);
+    assert!(human.stdout.contains("0.9.0"), "{}", human.stdout);
+    assert!(!human.stdout.contains('\x1b'), "{}", human.stdout);
+    assert!(!human.stderr.contains('\x1b'), "{}", human.stderr);
+
+    let json_run = repo.run_env(&["audit", "--json", "--no-cache"], "", &env);
+    assert!(!json_run.ok(), "{}", json_run.stdout);
+    let parsed: Value = serde_json::from_str(&json_run.stdout).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["advisories"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["advisories"][0]["id"], "GHSA-test-keyko-1");
+    assert_eq!(parsed["advisories"][0]["upstream"], false);
+    assert_eq!(parsed["advisories"][0]["severity"], "error");
+    assert_eq!(parsed["advisories"][0]["summary"], "Evil ANSI Line2");
+}
+
+#[test]
+fn audit_treats_upstream_advisory_as_warning_and_honors_ignore_advisories() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    repo.set("dev", "A", "1");
+    let osv = serve(Box::new(|req: &Request| match req.path.as_str() {
+        "/v1/querybatch" => {
+            let body: Value = serde_json::from_str(&req.body).unwrap();
+            let results: Vec<Value> = body["queries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|q| {
+                    let pkg = q["package"]["name"].as_str().unwrap();
+                    if pkg.starts_with("github.com/getsops/sops") {
+                        json!({"vulns": [{"id": "GHSA-jgf3-f6rg-8x3h"}]})
+                    } else {
+                        json!({})
+                    }
+                })
+                .collect();
+            (200, json!({"results": results}).to_string())
+        }
+        "/v1/vulns/GHSA-jgf3-f6rg-8x3h" => (
+            200,
+            json!({
+                "id": "GHSA-jgf3-f6rg-8x3h",
+                "aliases": ["CVE-2099-0001"],
+                "summary": "Vault token exfiltration",
+                "affected": [{
+                    "package": {"ecosystem": "Go", "name": "github.com/getsops/sops/v3"},
+                    "ranges": [{"events": [{"fixed": "3.14.0"}]}]
+                }]
+            })
+            .to_string(),
+        ),
+        _ => (404, "{}".into()),
+    }));
+    let gh = current_github_mock(
+        format!("v{}", env!("CARGO_PKG_VERSION")),
+        detected_sops_tag(),
+    );
+    let env = [
+        ("KEYKO_OSV_URL", osv.url.as_str()),
+        ("KEYKO_GITHUB_URL", gh.url.as_str()),
+    ];
+
+    let warn_run = repo.run_env(&["audit"], "", &env);
+    assert!(warn_run.ok(), "{}{}", warn_run.stdout, warn_run.stderr);
+    assert!(
+        warn_run.stdout.contains("[upstream]"),
+        "{}",
+        warn_run.stdout
+    );
+    assert!(
+        warn_run.stdout.contains("GHSA-jgf3-f6rg-8x3h"),
+        "{}",
+        warn_run.stdout
+    );
+    assert!(
+        warn_run.stdout.contains("1 warning(s)"),
+        "{}",
+        warn_run.stdout
+    );
+    assert!(!warn_run.stdout.contains("rotate"), "{}", warn_run.stdout);
+
+    let strict_fail = repo.run_env(&["audit", "--strict"], "", &env);
+    assert!(!strict_fail.ok(), "{}", strict_fail.stdout);
+
+    std::fs::write(
+        repo.path("secrets/config.toml"),
+        format!(
+            "ignore_advisories = [\"CVE-2099-0001\"]\n{}",
+            repo.config("")
+        ),
+    )
+    .unwrap();
+    let ignored = repo.run_env(&["audit", "--strict", "--json"], "", &env);
+    assert!(ignored.ok(), "{}{}", ignored.stdout, ignored.stderr);
+    let parsed: Value = serde_json::from_str(&ignored.stdout).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["advisories"][0]["ignored"], true);
+    assert_eq!(parsed["advisories"][0]["severity"], "info");
+    assert_eq!(parsed["summary"]["warnings"], 0);
+}
+
+#[test]
+fn audit_reports_outdated_versions_and_handles_github_404() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    repo.set("dev", "A", "1");
+    let osv = clean_osv_mock();
+    let gh_outdated = serve_with_headers(Box::new(|req: &Request| match req.path.as_str() {
+        "/pokedotdev/keyko/releases/latest" => (
+            302,
+            vec![(
+                "Location".into(),
+                "https://github.com/pokedotdev/keyko/releases/tag/v99.0.0".into(),
+            )],
+            String::new(),
+        ),
+        _ => (404, Vec::new(), String::new()),
+    }));
+    let env = [
+        ("KEYKO_OSV_URL", osv.url.as_str()),
+        ("KEYKO_GITHUB_URL", gh_outdated.url.as_str()),
+    ];
+
+    let outdated = repo.run_env(&["audit"], "", &env);
+    assert!(outdated.ok(), "{}{}", outdated.stdout, outdated.stderr);
+    assert!(outdated.stdout.contains("99.0.0"), "{}", outdated.stdout);
+    assert!(outdated.stdout.contains("outdated"), "{}", outdated.stdout);
+
+    let strict_outdated = repo.run_env(&["audit", "--strict"], "", &env);
+    assert!(!strict_outdated.ok(), "{}", strict_outdated.stdout);
+
+    let gh_404 = serve_with_headers(Box::new(|_| (404, Vec::new(), String::new())));
+    let env_404 = [
+        ("KEYKO_OSV_URL", osv.url.as_str()),
+        ("KEYKO_GITHUB_URL", gh_404.url.as_str()),
+    ];
+    let ok_404 = repo.run_env(&["audit", "--strict", "--no-cache"], "", &env_404);
+    assert!(ok_404.ok(), "{}{}", ok_404.stdout, ok_404.stderr);
+}
+
+#[test]
+fn audit_fails_on_osv_network_error_and_supports_offline_and_no_project() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    repo.set("dev", "A", "1");
+
+    // Bind then drop so the port refuses connections deterministically.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+
+    let gh = current_github_mock(
+        format!("v{}", env!("CARGO_PKG_VERSION")),
+        detected_sops_tag(),
+    );
+    let failed = repo.run_env(
+        &["audit", "--json"],
+        "",
+        &[
+            ("KEYKO_OSV_URL", dead_url.as_str()),
+            ("KEYKO_GITHUB_URL", gh.url.as_str()),
+        ],
+    );
+    assert!(!failed.ok(), "{}", failed.stdout);
+    let parsed: Value = serde_json::from_str(&failed.stdout).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert!(parsed["summary"]["errors"].as_u64().unwrap() >= 1);
+
+    let offline = repo.run(&["audit", "--offline"]);
+    assert!(offline.ok(), "{}{}", offline.stdout, offline.stderr);
+    assert!(offline.stdout.contains("[offline]"), "{}", offline.stdout);
+
+    let outside = tempfile::tempdir().unwrap();
+    let no_proj = repo.run_in(outside.path(), &["audit", "--offline", "--json"], "", &[]);
+    assert!(no_proj.ok(), "{}{}", no_proj.stdout, no_proj.stderr);
+    let parsed: Value = serde_json::from_str(&no_proj.stdout).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["offline"], true);
+    assert!(
+        parsed["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("no secrets/config.toml found"))),
+        "{}",
+        no_proj.stdout
+    );
+}
+
+#[test]
+fn audit_checks_local_key_and_project_hygiene_without_prompting() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    repo.set("dev", "A", "1");
+
+    // A: legacy personal key with 0644 permissions -> warnings, fails --strict.
+    let legacy = legacy_key();
+    let legacy_path = key_file(&repo, "legacy", &legacy);
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&legacy_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let warn_key = repo.run_env(
+        &["audit", "--offline"],
+        "",
+        &[("KEYKO_KEY_FILE", legacy_path.as_str())],
+    );
+    assert!(warn_key.ok(), "{}{}", warn_key.stdout, warn_key.stderr);
+    assert!(warn_key.stdout.contains("0644"), "{}", warn_key.stdout);
+    assert!(
+        warn_key.stdout.contains("legacy X25519"),
+        "{}",
+        warn_key.stdout
+    );
+
+    let strict_key = repo.run_env(
+        &["audit", "--offline", "--strict"],
+        "",
+        &[("KEYKO_KEY_FILE", legacy_path.as_str())],
+    );
+    assert!(!strict_key.ok(), "{}", strict_key.stdout);
+
+    // B: passphrase-locked PQ key without KEYKO_PASSPHRASE does not prompt and passes --strict.
+    let pq = key();
+    let pq_path = key_file(&repo, "pq", &pq);
+    std::fs::set_permissions(&pq_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let lock = repo.run_env(
+        &["keygen", "--lock"],
+        "",
+        &[
+            ("KEYKO_KEY_FILE", pq_path.as_str()),
+            ("KEYKO_PASSPHRASE", "test-passphrase"),
+        ],
+    );
+    assert!(lock.ok(), "{}", lock.stderr);
+
+    let locked_audit = repo.run_env(
+        &["audit", "--offline", "--strict"],
+        "",
+        &[("KEYKO_KEY_FILE", pq_path.as_str())],
+    );
+    assert!(
+        locked_audit.ok(),
+        "{}{}",
+        locked_audit.stdout,
+        locked_audit.stderr
+    );
+    assert!(
+        locked_audit.stdout.contains("passphrase-protected"),
+        "{}",
+        locked_audit.stdout
+    );
+
+    // C: stale max_age_days warns and fails --strict.
+    std::fs::write(
+        repo.path("secrets/config.toml"),
+        format!("max_age_days = 90\n{}", repo.config("")),
+    )
+    .unwrap();
+    let env_text = repo.read("secrets/dev.env");
+    let stale_line = env_text
+        .lines()
+        .find(|l| l.starts_with("sops_lastmodified="))
+        .unwrap()
+        .to_string();
+    std::fs::write(
+        repo.path("secrets/dev.env"),
+        env_text.replace(&stale_line, "sops_lastmodified=2020-01-01T00:00:00Z"),
+    )
+    .unwrap();
+    let stale = repo.run(&["audit", "--offline"]);
+    assert!(stale.ok(), "{}{}", stale.stdout, stale.stderr);
+    assert!(
+        stale.stdout.contains("max_age_days = 90"),
+        "{}",
+        stale.stdout
+    );
+    assert!(!repo.run(&["audit", "--offline", "--strict"]).ok());
+
+    // D: unencrypted .env under secrets/ fails non-strict audit.
+    std::fs::write(repo.path("secrets/leak.env"), "PLAIN=1\n").unwrap();
+    let leak = repo.run(&["audit", "--offline"]);
+    assert!(!leak.ok(), "{}", leak.stdout);
+    assert!(
+        leak.stdout.contains("is not encrypted with sops"),
+        "{}",
+        leak.stdout
     );
 }

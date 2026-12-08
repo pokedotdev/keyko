@@ -14,6 +14,7 @@ pub struct Request {
 }
 
 pub type Handler = Box<dyn Fn(&Request) -> (u16, String) + Send>;
+pub type HeadersHandler = Box<dyn Fn(&Request) -> (u16, Vec<(String, String)>, String) + Send>;
 
 pub struct Fake {
     pub url: String,
@@ -21,6 +22,13 @@ pub struct Fake {
 }
 
 pub fn serve(handler: Handler) -> Fake {
+    serve_with_headers(Box::new(move |req| {
+        let (status, body) = handler(req);
+        (status, Vec::new(), body)
+    }))
+}
+
+pub fn serve_with_headers(handler: HeadersHandler) -> Fake {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -60,11 +68,15 @@ pub fn serve(handler: Handler) -> Fake {
                 headers,
                 body: String::from_utf8(body).unwrap(),
             };
-            let (status, body) = handler(&request);
+            let (status, resp_headers, body) = handler(&request);
             log.lock().unwrap().push(request);
+            let mut extra = String::new();
+            for (k, v) in resp_headers {
+                extra.push_str(&format!("{k}: {v}\r\n"));
+            }
             let _ = write!(
                 stream,
-                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
         }
