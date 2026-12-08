@@ -51,8 +51,6 @@ The `@pokedotdev/keyko` package pulls in the binary for the machine from `@poked
 scripts/install-keyko.sh 0.4.1 <sha256 of keyko-linux-amd64> .cache/keyko
 ```
 
-While this repository is private, downloads need `KEYKO_GITHUB_TOKEN` (a token that can read it).
-
 ## Quick start: personal keys
 
 Start the project:
