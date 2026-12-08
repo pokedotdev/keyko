@@ -138,7 +138,7 @@ Add a teammate: a tailnet admin adds their login to the project's group in the T
 | [People](docs/people.md) | Personal keys: joining, adding, removing, new machines, combining with a key server. |
 | [Key server](docs/key-server.md) | Setup (Tailscale policy, Docker Compose, Dokploy, systemd), onboarding over the tailnet, rotating a level. |
 | [Machines](docs/machines.md) | CI and build platforms. |
-| [Agents](docs/agents.md) | What Claude Code may do, how it gets `dev` access, and the agent skill. |
+| [Agents](docs/agents.md) | Standard coding agent detection, configurable `[agents]` permissions, and the agent skill. |
 | [Migrating](docs/migrating.md) | An existing SOPS + age project, a tierkey project (keyko's old name), or a tierkey 0.1 project that listed people under `[machines]`. |
 | [Development](docs/development.md) | Building, testing and releasing keyko. |
 
