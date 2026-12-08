@@ -411,6 +411,15 @@ pub fn resolve_personal_key_source(agent: bool) -> Result<PersonalKeySource> {
     Ok(PersonalKeySource::File(personal_key_file()))
 }
 
+/// Human-readable description of the active personal key source for error messages.
+pub fn personal_key_label(agent: bool) -> String {
+    match resolve_personal_key_source(agent) {
+        Ok(PersonalKeySource::AgentFile(p) | PersonalKeySource::File(p)) => p.display().to_string(),
+        Ok(PersonalKeySource::Command { .. }) => "key_cmd".to_string(),
+        Err(_) => personal_key_file().display().to_string(),
+    }
+}
+
 /// Your own key: KEYKO_KEY_FILE, else `keyko/key.txt` in the user's config directory
 /// (`$XDG_CONFIG_HOME`, else `~/.config`). One key per person, for every project. A key made
 /// before the rename, at `tierkey/key.txt`, is used while there is none at the new path.
@@ -1005,13 +1014,7 @@ impl<'a> Keys<'a> {
     /// Why you cannot open a level through `[people]`, and the command that fixes it.
     pub fn no_access(&self, mine: &Mine, level: &str) -> String {
         let project = &self.project.config.project;
-        let key_desc = match resolve_personal_key_source(self.agent) {
-            Ok(PersonalKeySource::AgentFile(p) | PersonalKeySource::File(p)) => {
-                p.display().to_string()
-            }
-            Ok(PersonalKeySource::Command { .. }) => "key_cmd".to_string(),
-            Err(_) => personal_key_file().display().to_string(),
-        };
+        let key_desc = personal_key_label(self.agent);
         if mine.blocked_break_glass {
             return format!(
                 "your key file {key_desc} holds a break-glass key, which agents do not use by default; give the agent \

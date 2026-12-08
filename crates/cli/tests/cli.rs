@@ -3836,4 +3836,23 @@ fn key_cmd_auto_caches_public_key_and_agent_key_file_avoids_prompts() {
         "prod-secret"
     );
     assert_eq!(count_calls(), 3);
+
+    // 8. Missing agent_key_file reports the configured agent_key_file path in `whoami`.
+    let missing_agent = keyko_cfg_dir.join("missing-agent-key.txt");
+    let missing_agent_env = [
+        ("XDG_CONFIG_HOME", xdg.path().to_str().unwrap()),
+        ("KEYKO_KEY_FILE", ""),
+        ("KEYKO_SERVER", "off"),
+        ("AI_AGENT", "1"),
+        ("KEYKO_AGENT_KEY_FILE", missing_agent.to_str().unwrap()),
+    ];
+    let missing_who = repo.run_env(&["whoami"], "", &missing_agent_env);
+    assert!(!missing_who.ok());
+    assert!(
+        missing_who
+            .stderr
+            .contains(&missing_agent.display().to_string()),
+        "{}",
+        missing_who.stderr
+    );
 }

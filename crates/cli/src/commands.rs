@@ -15,7 +15,7 @@ use keyko_core::{
 use crate::config::{AgentCapability, AppKind, Config, Project};
 use crate::dokploy::Dokploy;
 use crate::keys::{
-    KeyEnv, KeyFile, Keys, PersonalKeySource, parse_key_pairs, personal_key_file, pub_sidecar,
+    KeyEnv, KeyFile, Keys, PersonalKeySource, parse_key_pairs, personal_key_label, pub_sidecar,
     read_new_passphrase, read_passphrase, resolve_personal_key_source, shell_quote, suggested_name,
     this_command, to_name,
 };
@@ -1746,7 +1746,7 @@ impl Ctx {
             if mine.public().is_none() {
                 return fail(format!(
                     "you have no key at {} and this project has no key server; run: keyko join",
-                    personal_key_file().display()
+                    personal_key_label(keys.agent)
                 ));
             }
             return Ok(());
