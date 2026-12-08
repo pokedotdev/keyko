@@ -8,7 +8,8 @@ keyko looks for `secrets/config.toml` in the current directory or above it. `key
 # secrets/config.toml
 project = "myapp"                          # the project's name on the key server
 require_pq = true                          # require post-quantum hybrid age1pq1... keys (set by `keyko init`)
-server = "https://keyko.example.ts.net"    # the key server; KEYKO_SERVER overrides it
+# max_age_days = 90                        # warn in `keyko check` when a file has not been rotated within N days
+server = "https://keyko.example.ts.net"    # the key server (https:// required outside loopback); KEYKO_SERVER overrides it
 auto = "{env}/pages.env"                   # what `run auto` opens (the default)
 
 # Maintainers' break-glass public keys: they open every file. The private keys stay offline.
@@ -68,6 +69,12 @@ env = "preview"
 `project` is required, and so is `[levels]` or `[people]` (or both). A project without a key server leaves out `server` and `[levels]`; one without per-person keys leaves out `[people]`.
 
 New keys use hybrid post-quantum `age` (`ML-KEM-768 + X25519`, `age1pq1...`). Legacy X25519 keys (`age1...`) remain accepted for backwards compatibility unless `require_pq = true` is set (which `keyko init` sets by default when your personal key is post-quantum). See [Migrating](migrating.md#to-post-quantum-keys).
+
+Optional policy keys:
+
+- `require_pq = true`: blocks `keyko check`, `set`, and adding legacy keys while still allowing migration commands (`keygen --upgrade`, `rotate-level`, `rekey`).
+- `max_age_days = N`: makes `keyko check` warn when a file's `sops_lastmodified` date is older than `N` days, prompting you to run `keyko rekey --rotate` and rotate long-lived secrets.
+- `server`: must use `https://` for remote hosts (loopback `http://` is allowed, or set `KEYKO_ALLOW_INSECURE_HTTP=1` for local tests).
 
 ## Levels
 

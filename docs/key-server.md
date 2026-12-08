@@ -10,7 +10,7 @@ One `keyko-server` serves level keys for any number of projects, over Tailscale.
 
 ## How it works
 
-The key server keeps each level's private key and is reachable only on the tailnet, through `tailscale serve`, which tells it who is calling and which levels the Tailscale policy grants them. The CLI fetches the keys it needs into memory for one command and never writes them to disk.
+The key server keeps each level's private key and is reachable only on the tailnet, through `tailscale serve` (HTTPS, which the CLI requires for non-loopback `server` URLs unless `KEYKO_ALLOW_INSECURE_HTTP=1`), which tells it who is calling and which levels the Tailscale policy grants them. The CLI fetches the keys it needs into memory for one command and never writes them to disk.
 
 ```
                  tailnet (WireGuard)               your server
@@ -37,6 +37,7 @@ It trusts the identity headers that `tailscale serve` sets (and strips from inco
 | `KEYKO_LISTEN` | `127.0.0.1:8787` | |
 | `KEYKO_CAPABILITY` | `github.com/pokedotdev/keyko/cap/keyko` | The app capability it reads grants from. |
 | `KEYKO_ACCESS_FILE` | none | Fallback grants by login, for when app capabilities cannot be forwarded ([below](#without-app-capabilities)). |
+| `KEYKO_LOG_FORMAT` | `text` | Audit log format on stdout: `text` or `json` (structured single-line JSON events). |
 | `KEYKO_KEY__<PROJECT>__<LEVEL>` | | Level private keys. |
 
 | Endpoint | Returns |

@@ -68,5 +68,5 @@ Remember that in SOPS, if a file still lists even a single legacy X25519 recipie
    keyko check --strict
    ```
 
-   With `require_pq = true`, `keyko check` (and `Config::parse`) rejects any legacy X25519 key in `secrets/config.toml` or any encrypted `.env` file.
+   With `require_pq = true`, `keyko check`, `keyko set`, and adding legacy keys fail if any legacy X25519 key remains, while migration commands (`keygen --upgrade`, `rotate-level`, `rekey`) keep working so you can finish migrating safely.
 5. **Old git history and long-lived secrets.** Migrating and rotating data keys protects future versions of your files, not snapshots already committed under legacy X25519 keys. In a private repository, rewriting git history (e.g., with `git filter-repo` followed by a force-push) shrinks future exposure, but it cannot erase existing clones, forks, or caches. For any secret that must remain confidential long-term and was ever committed to a public or widely cloned repository under a legacy X25519 key, rotate the secret value itself at its source.

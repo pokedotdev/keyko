@@ -61,7 +61,7 @@ You cannot open or change existing files of `preview`, `production` or other lev
    keyko sync production/api --dry-run            # if the project pushes it to Dokploy
    ```
 
-`edit`, `keygen --level`, `keygen --upgrade`, `rotate-level` and `people add`/`remove` are refused for agents. Leave `rekey`, `revoke`, `sync`, `pair` and `init` to a person as well.
+`edit`, `keygen --level`, `keygen --upgrade`, `keygen --lock`, `keygen --unlock`, `keygen --passphrase`, `install-hook`, `rotate-level` and `people add`/`remove` are refused for agents. Leave `rekey`, `revoke`, `sync`, `pair` and `init` to a person as well. Passphrase-protected key files cannot be unlocked by agents; ask the user to run the command.
 
 ## Getting dev access
 
@@ -87,7 +87,8 @@ On a git conflict in `secrets/<file>.env`, resolve the key lines like any confli
 | Message | Meaning, and what to do |
 | --- | --- |
 | `agents can only open dev-level files ...; ask the user to run it: keyko ...` | Expected. Give the user that command. |
-| `agents cannot ...; ask the user to run it: keyko ...` | Same: `edit`, `keygen --level`, `rotate-level` and `people add`/`remove` are for people. |
+| `agents cannot ...; ask the user to run it: keyko ...` | Same: `edit`, `keygen --level`/`--upgrade`/`--lock`/`--unlock`, `install-hook`, `rotate-level` and `people add`/`remove` are for people. |
+| `your key file ... is passphrase-protected; agents cannot unlock it` | The user locked their key file with `--lock`. Give them the exact command to run themselves. |
 | `level dev of <project> opens with personal keys, and you have none ...; run: keyko join` | See [Getting dev access](#getting-dev-access). |
 | `your key is not in [people] ...; ask a maintainer to run: keyko people add ...` | Give the user that command. |
 | `<name> does not have level dev ...; ask a maintainer to run: keyko people add <name> --levels dev` | Same. |

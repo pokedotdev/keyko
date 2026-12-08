@@ -18,7 +18,18 @@ One project can use both (see [Mixing with level keys](#mixing-with-level-keys))
 
 ## Your key
 
-Your key is `~/.config/keyko/key.txt` (`$XDG_CONFIG_HOME/keyko/key.txt`). `KEYKO_KEY_FILE` points elsewhere, for example at a key you already use with sops. `keyko join` and `keyko init` create it, with mode 600, when you have none. It is the only copy: back it up, and never share or commit it.
+Your key is `~/.config/keyko/key.txt` (`$XDG_CONFIG_HOME/keyko/key.txt`). `KEYKO_KEY_FILE` points elsewhere, for example at a key you already use with sops. `keyko join` and `keyko init` create it, with mode 600, when you have none. Keep permissions at `0600` (keyko warns if group or world bits are set). It is the only copy: back it up, and never share or commit it.
+
+### Locking your key with a passphrase
+
+To protect your private key at rest on disk:
+
+```bash
+keyko keygen --lock      # encrypts key.txt with an age passphrase and writes key.txt.pub
+keyko keygen --unlock    # decrypts back to plaintext mode 0600 and removes key.txt.pub
+```
+
+`key.txt` becomes a standard ASCII-armored `age` scrypt file (decryptable with `age -d` as well as keyko). Commands that only inspect your identity (`keyko whoami`) read `key.txt.pub` without prompting, and commands that only fetch other levels from the key server never prompt either. For non-interactive scripts, set `KEYKO_PASSPHRASE`.
 
 ## Starting a project
 

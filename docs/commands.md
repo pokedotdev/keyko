@@ -22,6 +22,7 @@ A `<target>` names a `.env` file under `secrets/`: `dev`, `production/api`, `aut
 | `recipients [target] [--full]` | The public keys that can open each file, labelled from the config (shortened by default; `--full` prints complete keys). |
 | `rekey [--rotate]` | Regenerates `.sops.yaml` and re-encrypts every file for its recipients. `--rotate` also generates fresh AES-256-GCM data keys for every file (done automatically when migrating off a legacy X25519 key). |
 | `merge-fix <target>` | Re-signs a file after a hand-resolved git conflict. |
+| `install-hook [--force]` | Installs a git `pre-commit` hook that runs `keyko check` whenever `secrets/` is staged (`--force` replaces an existing hook not made by keyko). |
 
 ## People
 
@@ -41,9 +42,11 @@ See [People](people.md).
 
 | Command | What it does |
 | --- | --- |
-| `keygen [--out FILE]` | Creates a break-glass key (default `.age/key.txt` in the main checkout, shared by worktrees). |
+| `keygen [--out FILE] [--passphrase]` | Creates a break-glass key (default `.age/key.txt` in the main checkout, shared by worktrees); `--passphrase` encrypts it with an age passphrase and writes a `.pub` sidecar. |
 | `keygen --level L [--out FILE] [--deploy] [--yes]` | Creates level `L`: its public key goes into the config, its private key to `--out FILE`, or to the key server's Dokploy service when `[dokploy.key_server]` is set. |
 | `keygen --upgrade` | Upgrades your personal key file to post-quantum hybrid (`AGE-SECRET-KEY-PQ-1...`), keeping any legacy X25519 key below it so unmigrated projects keep opening, and upgrades your key in the current project. |
+| `keygen --lock [--out FILE]` | Encrypts a key file at rest with an age scrypt passphrase (`KEYKO_PASSPHRASE` or prompt) and writes a `.pub` sidecar for keyless commands (`whoami`). |
+| `keygen --unlock [--out FILE]` | Decrypts a passphrase-protected key file back to plaintext mode `0600` and removes its `.pub` sidecar. |
 | `rotate-level L [--out FILE] [--deploy] [--yes]` | Replaces level `L`'s key: saves the new private key first, then re-encrypts every file of the level with new data keys, and lists the values the level could read. |
 | `revoke <age-pubkey>` | After you remove a key from the config: rekeys, gives the files it could open new data keys, and lists the values to rotate. |
 
@@ -68,11 +71,11 @@ For each command, keyko picks the first of these that applies:
 
 Steps 2 and 3 combine: your key covers your levels, and the key server the rest.
 
-sops runs with an empty config directory, so it never picks up a stray `~/.config/sops/age/keys.txt`.
+sops runs with an empty private config directory (`0700`), so it never picks up a stray `~/.config/sops/age/keys.txt`. Key files with group or world permissions warn to run `chmod 600`. When a key file is passphrase-locked, set `KEYKO_PASSPHRASE` for non-interactive runs or let keyko prompt once per command.
 
 ### Reaching the key server
 
-The key server's `*.ts.net` name is looked up with the system resolver first. If that fails, keyko asks Tailscale's MagicDNS resolver (`100.100.100.100`) directly. The static Linux binary reads `/etc/resolv.conf` itself, so it misses the split DNS that systemd-resolved does for other programs when another VPN (Cloudflare WARP, for example) owns that file.
+`server` must use `https://` unless it targets a loopback address (`localhost`, `127.0.0.1`, `::1`) or `KEYKO_ALLOW_INSECURE_HTTP=1` is set. The key server's `*.ts.net` name is looked up with the system resolver first. If that fails, keyko asks Tailscale's MagicDNS resolver (`100.100.100.100`) directly. The static Linux binary reads `/etc/resolv.conf` itself, so it misses the split DNS that systemd-resolved does for other programs when another VPN (Cloudflare WARP, for example) owns that file.
 
 ## Errors
 

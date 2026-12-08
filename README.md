@@ -22,7 +22,7 @@ Machine keys (CI, Cloudflare Pages) and maintainers' break-glass keys can open f
 
 ## Install
 
-keyko calls the `sops` binary (3.12 or later, required for post-quantum age keys). Where `sops` is not on `PATH` or is older than 3.12, keyko downloads the pinned release (3.13.3) into `<project>/.cache/` and checks its SHA-256, so build machines need nothing else.
+keyko calls the `sops` binary (3.12 or later, required for post-quantum age keys). Where `sops` is not on `PATH` or is older than 3.12, keyko downloads the pinned release (3.13.3) into `<project>/.cache/` and verifies its SHA-256 checksum on every run, so build machines need nothing else.
 
 **npm**, for JavaScript projects and for build platforms that run `npm`/`pnpm install` (Cloudflare Pages, Netlify, Vercel):
 
@@ -59,6 +59,8 @@ Start the project:
 
 ```bash
 keyko init                        # secrets/config.toml, with you holding every level
+keyko install-hook                # optional: run `keyko check` in git pre-commit when secrets/ changes
+keyko keygen --lock               # optional: encrypt ~/.config/keyko/key.txt with a passphrase
 keyko set dev DATABASE_URL        # prompted, hidden; creates secrets/dev.env
 keyko run dev -- pnpm dev
 keyko check && git add secrets && git commit -m "secrets: add DATABASE_URL" && git push
