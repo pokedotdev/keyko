@@ -10,7 +10,7 @@ A `<target>` names a `.env` file under `secrets/`: `dev`, `production/api`, `aut
 | `set <target> NAME [--random N]` | Sets a value: prompted (hidden), from stdin, or `N` random bytes as hex. Creates the file. |
 | `unset <target> NAME` | Removes a key. |
 | `names <target>` | Key names, without decrypting. |
-| `edit <target>` | The decrypted file in `$EDITOR` (people only, not agents). |
+| `edit <target>` | The decrypted file in `$EDITOR` (people only by default; agents need `"edit"` in `[agents].allow`). |
 | `env [branch]` | The environment a branch deploys to. |
 | `pair list\|add\|remove <target> LIST [NAME [<target>:VAR ...]]` | Rotates one key at a time in a `name=key,...` list; `add` also sets the new key in each `<target>:VAR`. |
 
@@ -19,7 +19,7 @@ A `<target>` names a `.env` file under `secrets/`: `dev`, `production/api`, `aut
 | Command | What it does |
 | --- | --- |
 | `check [--remote] [--strict]` | Every file encrypted, for exactly its recipients; `.sops.yaml` current; no stray files; every environment mapped. Needs no key, so CI runs it. `--strict` fails if any legacy X25519 key remains (even without `require_pq = true`). `--remote` also compares key names with Dokploy (if configured). |
-| `audit [--offline] [--json] [--strict] [--no-cache]` | Queries OSV.dev (`keyko`, `keyko-core`, `@pokedotdev/keyko`, `age`, `sops`) and GitHub Releases, and runs local key/project hygiene checks (`0600` permissions on personal and break-glass keys, passphrase lock, `require_pq`, `max_age_days`, `check`). Advisories for `keyko` and OSV network failures (without `--offline`) exit `1`; upstream `sops`/`age` advisories and outdated releases warn with `[upstream]` and exit `0` unless `--strict` is set (silence specific upstream IDs/aliases — never `keyko` advisories — with `ignore_advisories` in `secrets/config.toml`). Caches remote results for 1 hour (`$XDG_CACHE_HOME/keyko/audit-cache.json`, mode `0600`). `--offline` skips network calls (also useful outside a project); `--json` outputs structured JSON; `--no-cache` bypasses the cache. Sends only public package names and versions — never keys, repo names, or secret values (`run`, `set`, `edit`, `check`, and the git hook remain 100% offline). |
+| `audit [--offline] [--json] [--strict] [--no-cache]` | Queries OSV.dev (`keyko`, `keyko-core`, `@pokedotdev/keyko`, `age`, `sops`) and GitHub Releases, and runs local key/project hygiene checks (`0600` permissions on personal, break-glass, and `agent_key_file` keys, `~/.config/keyko/config.toml` safety and `key_cmd` cached public key type, passphrase lock, `require_pq`, `max_age_days`, `check`). Advisories for `keyko` and OSV network failures (without `--offline`) exit `1`; upstream `sops`/`age` advisories and outdated releases warn with `[upstream]` and exit `0` unless `--strict` is set (silence specific upstream IDs/aliases — never `keyko` advisories — with `ignore_advisories` in `secrets/config.toml`). Caches remote results for 1 hour (`$XDG_CACHE_HOME/keyko/audit-cache.json`, mode `0600`). `--offline` skips network calls (also useful outside a project); `--json` outputs structured JSON; `--no-cache` bypasses the cache. Sends only public package names and versions — never keys, repo names, or secret values (`run`, `set`, `edit`, `check`, and the git hook remain 100% offline). |
 | `recipients [target] [--full]` | The public keys that can open each file, labelled from the config (shortened by default; `--full` prints complete keys). |
 | `rekey [--rotate]` | Regenerates `.sops.yaml` and re-encrypts every file for its recipients. `--rotate` also generates fresh AES-256-GCM data keys for every file (done automatically when migrating off a legacy X25519 key). |
 | `merge-fix <target>` | Re-signs a file after a hand-resolved git conflict. |
@@ -66,7 +66,7 @@ See [Configuration](configuration.md#optional-dokploy).
 For each command, keyko picks the first of these that applies:
 
 1. **`SOPS_AGE_KEY` or `SOPS_AGE_KEY_FILE`**, when set: machines (CI, build platforms).
-2. **Your own key**, for the levels `[people]` gives you: `KEYKO_KEY_FILE`, else `~/.config/keyko/key.txt` (`$XDG_CONFIG_HOME/keyko/key.txt`). A `.age/key.txt` in the main checkout counts as yours too when its public key is under `[people]`.
+2. **Your own key**, for the levels `[people]` gives you (in order of precedence): `KEYKO_AGENT_KEY_FILE` (agent mode only), `KEYKO_KEY_FILE`, `KEYKO_KEY_CMD`, `agent_key_file` (agent mode only) or `key_cmd` in `~/.config/keyko/config.toml`, else `~/.config/keyko/key.txt` (`$XDG_CONFIG_HOME/keyko/key.txt`). A `.age/key.txt` in the main checkout counts as yours too when its public key is under `[people]`.
 3. **The key server**, for the levels the command needs that your key does not cover. keyko asks for exactly those, once per run, and passes them to `sops` in its environment. They never reach the command `run` starts, nor the disk.
 4. **The break-glass key file**: `KEYKO_BREAK_GLASS_KEY_FILE`, else `.age/key.txt` next to the main checkout. Used when there is no server, it cannot be reached, or it does not give a level you need. Commands that re-encrypt (`rekey`, `revoke`, `rotate-level`, `merge-fix`, `people`) also pass it alongside the other keys whenever the file exists, so files that are not yet encrypted for their level, as during a migration, still open.
 

@@ -133,7 +133,7 @@ Add a teammate: a tailnet admin adds their login to the project's group in the T
 
 | | |
 | --- | --- |
-| [Configuration](docs/configuration.md) | `secrets/config.toml`: levels, people, machines, file rules, branches, Dokploy; targets. |
+| [Configuration](docs/configuration.md) | `secrets/config.toml` (levels, people, machines, file rules, branches, Dokploy, `[agents]`), targets, and `~/.config/keyko/config.toml` (`key_cmd`, `agent_key_file`). |
 | [Commands](docs/commands.md) | Every subcommand, and which key each command uses. |
 | [People](docs/people.md) | Personal keys: joining, adding, removing, new machines, combining with a key server. |
 | [Key server](docs/key-server.md) | Setup (Tailscale policy, Docker Compose, Dokploy, systemd), onboarding over the tailnet, rotating a level. |

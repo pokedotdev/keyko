@@ -48,9 +48,9 @@ keyko unset dev NAME
 
 `set` creates the file and key if they are missing. Commit the changed `secrets/*.env` file: the diff shows the key name and nothing readable.
 
-## Anything above dev: prepare it and hand over
+## Anything above allowed levels: prepare it and hand over
 
-You cannot open or change existing files of `preview`, `production` or other levels. Asking fails before any request, with `agents can only open dev-level files`. Do not look for a workaround. Instead:
+By default you cannot open or change existing files of `preview`, `production` or other levels above `dev` (unless `[agents].levels` in `secrets/config.toml` explicitly includes them). Asking for a disallowed level fails before any request, with `agents can only open ... files`. Do not look for a workaround. Instead:
 
 1. Write the code, config and docs that use the new variable. Check names with `keyko names <target>`.
 2. Give the user the exact commands to run, for example:
@@ -87,9 +87,10 @@ On a git conflict in `secrets/<file>.env`, resolve the key lines like any confli
 
 | Message | Meaning, and what to do |
 | --- | --- |
-| `agents can only open dev-level files ...; ask the user to run it: keyko ...` | Expected. Give the user that command. |
-| `agents cannot ...; ask the user to run it: keyko ...` | Same: `edit`, `keygen --level`/`--upgrade`/`--lock`/`--unlock`, `install-hook`, `rotate-level` and `people add`/`remove` are for people. |
+| `agents can only open ... files ...; ask the user to run it: keyko ...` | Expected when the level is not allowed by `[agents].levels` (`dev` by default). Give the user that command. |
+| `agents cannot ...; ask the user to run it: keyko ...` | Same: `edit`, `sync`, `keygen --level`, `install-hook`, `rotate-level`, `people add`/`invite`/`remove` and accepting invites require explicit `[agents].allow` opt-in; personal key commands (`keygen --upgrade`/`--lock`/`--unlock`/`--passphrase`) are always for people. |
 | `your key file ... is passphrase-protected; agents cannot unlock it` | The user locked their key file with `--lock`. Give them the exact command to run themselves. |
+| `your key is provided by key_cmd; agents cannot invoke it by default ...` | The user stores their key in a password manager via `key_cmd`. Give them the command to run (or they can configure `agent_key_file` in `~/.config/keyko/config.toml`). |
 | `level dev of <project> opens with personal keys, and you have none ...; run: keyko join` | See [Getting dev access](#getting-dev-access). |
 | `your key is not in [people] ...; ask a maintainer to run: keyko people add ...` | Give the user that command. |
 | `<name> does not have level dev ...; ask a maintainer to run: keyko people add <name> --levels dev` | Same. |

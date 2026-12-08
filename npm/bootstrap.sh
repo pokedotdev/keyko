@@ -32,7 +32,7 @@ for name in "${names[@]}"; do
 {
   "name": "$name",
   "version": "0.0.0",
-  "description": "Placeholder that reserves the name for keyko; install @pokedotdev/keyko 0.4.1 or later",
+  "description": "Placeholder that reserves the name for keyko; install the latest @pokedotdev/keyko release",
   "homepage": "https://github.com/pokedotdev/keyko",
   "license": "MIT",
   "repository": {

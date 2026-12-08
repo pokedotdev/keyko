@@ -40,7 +40,8 @@ pub fn info(message: &str) {
 /// (the `auto` file of the current branch's environment) or a path to a .env file under secrets/.
 ///
 /// Keys: SOPS_AGE_KEY or SOPS_AGE_KEY_FILE when set (CI, Cloudflare Pages); else your own key
-/// (~/.config/keyko/key.txt) for the levels [people] gives you, and the level keys the key
+/// (`key_cmd` or `agent_key_file` in ~/.config/keyko/config.toml, KEYKO_KEY_FILE, or
+/// ~/.config/keyko/key.txt) for the levels [people] gives you, and the level keys the key
 /// server gives you for the rest, kept in memory; else the break-glass key file. Under coding
 /// agents (KEYKO_AGENT, AI_AGENT, CLAUDECODE, CODEX_CI, etc.) only dev is opened by default,
 /// configurable via [agents] in secrets/config.toml.
@@ -107,7 +108,7 @@ enum Cmd {
     },
     /// Remove a key.
     Unset { target: String, name: String },
-    /// Open the decrypted file in $EDITOR (people only).
+    /// Open the decrypted file in $EDITOR (people only by default).
     Edit { target: String },
     /// Every file encrypted for its recipients, every environment mapped. Needs no key.
     Check {
@@ -190,7 +191,7 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
-    /// Who the key server sees you as, and which levels it gives you.
+    /// Who you are in [people], and who the key server sees you as and which levels it gives you.
     Whoami,
     /// Install a git pre-commit hook that runs `keyko check` when `secrets/` changes.
     InstallHook {

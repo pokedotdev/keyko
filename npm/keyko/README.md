@@ -15,4 +15,4 @@ A build command, for example on Cloudflare Pages (which runs `pnpm install` firs
 pnpm exec keyko run auto --optional -- npm run build
 ```
 
-keyko calls `sops`; where it is not installed, keyko downloads a pinned release and checks its SHA-256.
+keyko calls `sops` (3.12 or later, required for post-quantum age keys); where it is not installed or is older than 3.12, keyko downloads a pinned release and checks its SHA-256.

@@ -14,7 +14,7 @@ The integration tests run the binary against throwaway git repositories with thr
 Bump `version` in the root `Cargo.toml` (and the `keyko-core` dependency version beside it), commit, then tag and push:
 
 ```bash
-git tag v0.2.0 && git push origin v0.2.0
+git tag v0.5.1 && git push origin v0.5.1
 ```
 
 [`release.yml`](../.github/workflows/release.yml) then:
@@ -46,4 +46,4 @@ npm/bootstrap.sh    # publishes placeholder 0.0.0 versions of @pokedotdev/keyko 
 Then, for each of the five packages, open **Settings > Trusted Publisher** on npmjs.com, choose GitHub Actions with owner `pokedotdev`, repository `keyko` and workflow `release.yml`, and allow `npm publish`.
 
 - Push the release tag within two days: npm expires a trusted publisher that has not published yet.
-- Provenance is added automatically once the repository is public.
+- Provenance is added automatically for public repositories.

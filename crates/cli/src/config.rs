@@ -160,7 +160,7 @@ pub struct BranchRule {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dokploy {
-    /// The panel, e.g. `http://my-vps.example.ts.net:3000`. DOKPLOY_URL overrides it.
+    /// The panel, e.g. `https://dokploy.example.ts.net`. DOKPLOY_URL overrides it.
     #[serde(default)]
     pub url: Option<String>,
     /// The file under secrets/ that holds DOKPLOY_API_KEY (and optionally DOKPLOY_URL).

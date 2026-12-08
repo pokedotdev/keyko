@@ -18,7 +18,7 @@ One project can use both (see [Mixing with level keys](#mixing-with-level-keys))
 
 ## Your key
 
-Your key is `~/.config/keyko/key.txt` (`$XDG_CONFIG_HOME/keyko/key.txt`). `KEYKO_KEY_FILE` points elsewhere, for example at a key you already use with sops. `keyko join` and `keyko init` create it, with mode 600, when you have none. Keep permissions at `0600` (keyko warns if group or world bits are set). It is the only copy: back it up, and never share or commit it.
+Your key is `~/.config/keyko/key.txt` (`$XDG_CONFIG_HOME/keyko/key.txt`). `KEYKO_KEY_FILE` points elsewhere, for example at a key you already use with sops. To keep your private key in a password manager (such as 1Password) instead of on disk, configure `key_cmd` in `~/.config/keyko/config.toml` (see [User-local configuration](configuration.md#user-local-configuration-configkeykoconfigtoml)). `keyko join` and `keyko init` create `key.txt`, with mode 600, when you have none (and no `key_cmd`). Keep permissions at `0600` (keyko warns if group or world bits are set). It is the only copy: back it up, and never share or commit it.
 
 ### Locking your key with a passphrase
 
@@ -86,7 +86,7 @@ The last person with a level that has no shared key cannot be removed, since nob
 
 ## A new machine
 
-Copy `~/.config/keyko/key.txt` over. Or run `keyko join` there and have a maintainer run `keyko people add bob <new key>`: that replaces the old key, gives its files new data keys, and lists the values it could open, to rotate if the old key may have leaked.
+Copy `~/.config/keyko/key.txt` over (or configure `key_cmd` in `~/.config/keyko/config.toml` if your key lives in a password manager). Or run `keyko join` there and have a maintainer run `keyko people add bob <new key>`: that replaces the old key, gives its files new data keys, and lists the values it could open, to rotate if the old key may have leaked.
 
 ## Mixing with level keys
 

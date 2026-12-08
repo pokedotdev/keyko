@@ -1,7 +1,8 @@
 //! Which age identity sops gets: `SOPS_AGE_KEY`/`SOPS_AGE_KEY_FILE` when set (CI, Cloudflare
-//! Pages); else your own key for the levels `[people]` gives you, plus level keys fetched from the
-//! key server into memory for the rest; else the break-glass key file. Commands that re-encrypt
-//! get the break-glass key alongside.
+//! Pages); else your own key (`agent_key_file` in agent mode, `key_cmd` in
+//! `~/.config/keyko/config.toml`, `KEYKO_KEY_FILE`, or `~/.config/keyko/key.txt`) for the levels
+//! `[people]` gives you, plus level keys fetched from the key server into memory for the rest;
+//! else the break-glass key file. Commands that re-encrypt get the break-glass key alongside.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -686,11 +687,12 @@ impl KeyFile {
 /// The keys of the person running keyko, as this project sees them.
 #[derive(Clone)]
 pub struct Mine {
-    /// Key files to hand to sops: your own, and `.age/key.txt` when it is a person's key.
+    /// Key sources to hand to sops: your own (`key.txt`, `key_cmd`, or `agent_key_file`), and
+    /// `.age/key.txt` when it is a person's key.
     pub files: Vec<KeyFile>,
     /// Who you are in `[people]`, and with which key.
     pub person: Option<(String, String)>,
-    /// Under an agent: your key file is a break-glass key, which agents never use.
+    /// Under an agent: your key is a break-glass key, which agents do not use by default.
     pub blocked_break_glass: bool,
 }
 
@@ -824,8 +826,8 @@ impl<'a> Keys<'a> {
         res
     }
 
-    /// Your key file, and `.age/key.txt` when the config lists its key under `[people]` (as in
-    /// projects that kept one key per person there).
+    /// Your personal key (`key.txt`, `key_cmd`, or `agent_key_file`), and `.age/key.txt` when the
+    /// config lists its key under `[people]` (as in projects that kept one key per person there).
     pub fn mine(&self) -> Mine {
         self.try_mine().unwrap_or_else(|_| Mine {
             files: Vec::new(),
@@ -1012,7 +1014,7 @@ impl<'a> Keys<'a> {
         };
         if mine.blocked_break_glass {
             return format!(
-                "your key file {key_desc} holds a break-glass key, which agents never use; give the agent \
+                "your key file {key_desc} holds a break-glass key, which agents do not use by default; give the agent \
                  a personal key with level {level} (keyko join, with KEYKO_KEY_FILE set to a new file)"
             );
         }

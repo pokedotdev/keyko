@@ -36,7 +36,7 @@ pub unsafe fn adopt_old_env_names() -> Vec<(String, String)> {
     adopted
 }
 
-/// The level Claude Code and other agents are limited to.
+/// Default level coding agents are limited to when `[agents].levels` is not configured.
 pub const AGENT_LEVEL: &str = "dev";
 
 /// Project and level names: lowercase letters and digits in dash-separated words.
