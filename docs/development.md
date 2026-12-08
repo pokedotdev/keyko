@@ -14,7 +14,7 @@ The integration tests run the binary against throwaway git repositories with thr
 Bump `version` in the root `Cargo.toml` (and the `keyko-core` dependency version beside it), commit, then tag and push:
 
 ```bash
-git tag v0.5.1 && git push origin v0.5.1
+git tag v0.5.2 && git push origin v0.5.2
 ```
 
 [`release.yml`](../.github/workflows/release.yml) then:

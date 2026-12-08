@@ -48,7 +48,7 @@ The `@pokedotdev/keyko` package pulls in the binary for the machine from `@poked
 **Release binaries.** Each `v*` tag publishes `keyko-{linux,darwin}-{amd64,arm64}` (static on Linux), `keyko-server-linux-{amd64,arm64}` and `SHA256SUMS`. [`scripts/install.sh`](scripts/install.sh) downloads a pinned version and checks it against a pinned checksum. Copy it into your project, so the checksum lives in your git:
 
 ```bash
-scripts/install-keyko.sh 0.5.1 <sha256 of keyko-linux-amd64> .cache/keyko
+scripts/install-keyko.sh 0.5.2 <sha256 of keyko-linux-amd64> .cache/keyko
 ```
 
 ## Quick start: personal keys
