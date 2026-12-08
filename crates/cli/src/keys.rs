@@ -5,10 +5,15 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use keyko_core::{AGENT_LEVEL, AccessResponse, KeysResponse, is_pq_public_key, public_key_of};
+use keyko_core::{
+    AGENT_LEVEL, AccessResponse, KeysResponse, decrypt_passphrase, is_encrypted_key_file,
+    is_pq_public_key, is_public_key, public_key_of,
+};
+use zeroize::Zeroizing;
 
 use crate::config::Project;
 use crate::{Result, fail, warn};
@@ -30,6 +35,8 @@ pub struct Keys<'a> {
     pub agent: bool,
     /// Level keys fetched so far: each invocation asks the server at most once per level.
     fetched: RefCell<BTreeMap<String, String>>,
+    /// Passphrase-unlocked key files cached for this invocation so prompts happen at most once.
+    unlocked: RefCell<BTreeMap<PathBuf, Vec<Zeroizing<String>>>>,
 }
 
 pub fn is_agent() -> bool {
@@ -61,12 +68,80 @@ pub fn personal_key_file() -> PathBuf {
     }
 }
 
+/// The public-key sidecar path for a passphrase-encrypted key file (`key.txt` -> `key.txt.pub`).
+pub fn pub_sidecar(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".pub");
+    PathBuf::from(name)
+}
+
+/// Reads an existing passphrase from `KEYKO_PASSPHRASE` or a hidden terminal prompt.
+pub fn read_passphrase(prompt: &str) -> Result<Zeroizing<String>> {
+    if let Some(pass) = std::env::var_os("KEYKO_PASSPHRASE")
+        .and_then(|v| v.into_string().ok())
+        .filter(|v| !v.is_empty())
+    {
+        return Ok(Zeroizing::new(pass));
+    }
+    if std::io::stdin().is_terminal() || std::io::stderr().is_terminal() {
+        let pass = rpassword::prompt_password(prompt)
+            .map_err(|e| format!("cannot read passphrase: {e}"))?;
+        return Ok(Zeroizing::new(pass));
+    }
+    fail("key file is passphrase-protected; run in a terminal or set KEYKO_PASSPHRASE")
+}
+
+/// Reads and confirms a new passphrase from `KEYKO_PASSPHRASE` or hidden terminal prompts.
+pub fn read_new_passphrase(prompt: &str) -> Result<Zeroizing<String>> {
+    if let Some(pass) = std::env::var_os("KEYKO_PASSPHRASE")
+        .and_then(|v| v.into_string().ok())
+        .filter(|v| !v.is_empty())
+    {
+        return Ok(Zeroizing::new(pass));
+    }
+    if std::io::stdin().is_terminal() || std::io::stderr().is_terminal() {
+        let first = Zeroizing::new(
+            rpassword::prompt_password(prompt)
+                .map_err(|e| format!("cannot read passphrase: {e}"))?,
+        );
+        if first.is_empty() {
+            return fail("passphrase cannot be empty");
+        }
+        let second = Zeroizing::new(
+            rpassword::prompt_password("Confirm passphrase: ")
+                .map_err(|e| format!("cannot read passphrase: {e}"))?,
+        );
+        if *first != *second {
+            return fail("passphrases do not match");
+        }
+        return Ok(first);
+    }
+    fail("setting a passphrase needs a terminal or KEYKO_PASSPHRASE")
+}
+
+/// Extracts `(private, public)` age key pairs from key file text.
+pub fn parse_key_pairs(text: &str) -> (Vec<Zeroizing<String>>, Vec<String>) {
+    let mut private = Vec::new();
+    let mut public = Vec::new();
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("AGE-SECRET-KEY-"))
+    {
+        if let Some(pub_key) = public_key_of(line) {
+            private.push(Zeroizing::new(line.to_string()));
+            public.push(pub_key);
+        }
+    }
+    (private, public)
+}
+
 /// The age identities in a key file.
 #[derive(Clone)]
 pub struct KeyFile {
     pub path: PathBuf,
-    /// `AGE-SECRET-KEY-PQ-1...` or legacy `AGE-SECRET-KEY-1...` lines.
-    pub private: Vec<String>,
+    /// `AGE-SECRET-KEY-PQ-1...` or legacy `AGE-SECRET-KEY-1...` lines; None until unlocked.
+    private: Option<Vec<Zeroizing<String>>>,
     /// Their public keys, in the same order.
     pub public: Vec<String>,
 }
@@ -102,24 +177,65 @@ impl KeyFile {
     /// None when the file is missing or holds no valid key.
     pub fn read(path: &Path) -> Option<KeyFile> {
         check_private_key_permissions(path);
-        let text = std::fs::read_to_string(path).ok()?;
-        let mut private = Vec::new();
-        let mut public = Vec::new();
-        for line in text
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.starts_with("AGE-SECRET-KEY-"))
-        {
-            if let Some(pub_key) = public_key_of(line) {
-                private.push(line.to_string());
-                public.push(pub_key);
+        let text = Zeroizing::new(std::fs::read_to_string(path).ok()?);
+        if is_encrypted_key_file(&text) {
+            let public: Vec<String> = std::fs::read_to_string(pub_sidecar(path))
+                .ok()
+                .map(|s| {
+                    s.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !l.starts_with('#') && is_public_key(l))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !public.is_empty() {
+                return Some(KeyFile {
+                    path: path.to_path_buf(),
+                    private: None,
+                    public,
+                });
             }
+            if is_agent() {
+                return None;
+            }
+            let pass = read_passphrase(&format!("Passphrase for {}: ", path.display())).ok()?;
+            let plain = decrypt_passphrase(&text, &pass).ok()?;
+            let (private, public) = parse_key_pairs(&plain);
+            return (!private.is_empty()).then(|| KeyFile {
+                path: path.to_path_buf(),
+                private: Some(private),
+                public,
+            });
         }
+        let (private, public) = parse_key_pairs(&text);
         (!private.is_empty()).then(|| KeyFile {
             path: path.to_path_buf(),
-            private,
+            private: Some(private),
             public,
         })
+    }
+
+    pub fn private_keys(&self) -> Result<Vec<Zeroizing<String>>> {
+        if let Some(keys) = &self.private {
+            return Ok(keys.clone());
+        }
+        if is_agent() {
+            return fail(format!(
+                "your key file {} is passphrase-protected; agents cannot unlock it — ask the user to run it: {}",
+                self.path.display(),
+                this_command()
+            ));
+        }
+        let text = std::fs::read_to_string(&self.path)
+            .map_err(|e| format!("cannot read {}: {e}", self.path.display()))?;
+        let pass = read_passphrase(&format!("Passphrase for {}: ", self.path.display()))?;
+        let plain = decrypt_passphrase(&text, &pass)?;
+        let (private, _) = parse_key_pairs(&plain);
+        if private.is_empty() {
+            return fail(format!("{} holds no age key", self.path.display()));
+        }
+        Ok(private)
     }
 
     pub fn has_pq(&self) -> bool {
@@ -215,7 +331,18 @@ impl<'a> Keys<'a> {
             project,
             agent: is_agent(),
             fetched: RefCell::new(BTreeMap::new()),
+            unlocked: RefCell::new(BTreeMap::new()),
         }
+    }
+
+    fn unlock_file(&self, file: &KeyFile) -> Result<Vec<String>> {
+        if let Some(cached) = self.unlocked.borrow().get(&file.path) {
+            return Ok(cached.iter().map(|s| s.to_string()).collect());
+        }
+        let keys = file.private_keys()?;
+        let out = keys.iter().map(|s| s.to_string()).collect();
+        self.unlocked.borrow_mut().insert(file.path.clone(), keys);
+        Ok(out)
     }
 
     /// The key server's URL: KEYKO_SERVER (empty or `off` disables it), else the config's.
@@ -315,11 +442,18 @@ impl<'a> Keys<'a> {
         }
         let config = &self.project.config;
         let mine = self.mine();
-        let mut ids: Vec<String> = mine.files.iter().flat_map(|f| f.private.clone()).collect();
         let person = mine
             .person
             .as_ref()
             .and_then(|(name, _)| config.people.get(name).map(|p| (name, p)));
+        let covers_requested =
+            person.is_some_and(|(_, p)| levels.iter().any(|l| p.levels.contains(l)));
+        let mut ids: Vec<String> = Vec::new();
+        if covers_requested {
+            for f in &mine.files {
+                ids.extend(self.unlock_file(f)?);
+            }
+        }
         let missing: BTreeSet<String> = levels
             .iter()
             .filter(|l| person.is_none_or(|(_, p)| !p.levels.contains(l)))
@@ -371,8 +505,20 @@ impl<'a> Keys<'a> {
             }
         }
         if use_break_glass {
+            if !covers_requested
+                && !self.agent
+                && mine.person.is_none()
+                && mine
+                    .files
+                    .iter()
+                    .any(|f| f.public.iter().any(|k| config.break_glass.contains(k)))
+            {
+                for f in &mine.files {
+                    ids.extend(self.unlock_file(f)?);
+                }
+            }
             match KeyFile::read(&break_glass) {
-                Some(file) => ids.extend(file.private),
+                Some(file) => ids.extend(self.unlock_file(&file)?),
                 None => warn(&format!("cannot read a key from {}", break_glass.display())),
             }
         }

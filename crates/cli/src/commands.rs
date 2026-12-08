@@ -8,13 +8,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use keyko_core::{
-    generate_key, is_pq_public_key, is_public_key, key_env_var, short_public_key, valid_name,
+    decrypt_passphrase, encrypt_passphrase, generate_key, is_encrypted_key_file, is_pq_public_key,
+    is_public_key, key_env_var, short_public_key, valid_name,
 };
 
 use crate::config::{AppKind, Config, Project};
 use crate::dokploy::Dokploy;
 use crate::keys::{
-    KeyEnv, KeyFile, Keys, personal_key_file, shell_quote, suggested_name, this_command, to_name,
+    KeyEnv, KeyFile, Keys, parse_key_pairs, personal_key_file, pub_sidecar, read_new_passphrase,
+    read_passphrase, shell_quote, suggested_name, this_command, to_name,
 };
 use crate::sops::{Sops, path_str};
 use crate::{Cmd, PairCmd, PeopleCmd, Result, dotenv, fail, info};
@@ -26,13 +28,23 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
         Cmd::Init { name, project } => return init(&cwd, name, project),
         Cmd::Join { name, no_push } => return join(&cwd, name, no_push),
         Cmd::Keygen { upgrade: true, .. } => return keygen_upgrade(&cwd),
+        Cmd::Keygen {
+            lock: true, out, ..
+        } => return keygen_lock(out),
+        Cmd::Keygen {
+            unlock: true, out, ..
+        } => return keygen_unlock(out),
         other => other,
     };
     let ctx = Ctx {
         project: Project::find(&cwd)?,
     };
     match cmd {
-        Cmd::Init { .. } | Cmd::Join { .. } | Cmd::Keygen { upgrade: true, .. } => {
+        Cmd::Init { .. }
+        | Cmd::Join { .. }
+        | Cmd::Keygen { upgrade: true, .. }
+        | Cmd::Keygen { lock: true, .. }
+        | Cmd::Keygen { unlock: true, .. } => {
             unreachable!("handled above")
         }
         Cmd::People { full, cmd } => ctx.people(cmd.unwrap_or(PeopleCmd::List { full }), full),
@@ -86,16 +98,25 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
         Cmd::Keygen {
             level: None,
             out,
+            passphrase,
             upgrade: false,
+            lock: false,
+            unlock: false,
             ..
-        } => ctx.keygen_break_glass(out),
+        } => ctx.keygen_break_glass(out, passphrase),
         Cmd::Keygen {
             level: Some(level),
             out,
             deploy,
             yes,
             upgrade: false,
+            lock: false,
+            unlock: false,
+            passphrase: false,
         } => ctx.keygen_level(&level, out, deploy, yes),
+        Cmd::Keygen {
+            passphrase: true, ..
+        } => unreachable!("clap rejects --level with --passphrase"),
         Cmd::RotateLevel {
             level,
             out,
@@ -204,6 +225,11 @@ fn confirm(question: &str) -> Result<bool> {
 
 /// Writes a private key to a new file only its owner can read.
 fn write_private(file: &Path, comment: &str, private: &str) -> Result<()> {
+    write_private_new(file, &format!("{comment}\n{private}\n"))
+}
+
+/// Writes raw content to a new private key file with mode 0600.
+fn write_private_new(file: &Path, content: &str) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
@@ -215,7 +241,8 @@ fn write_private(file: &Path, comment: &str, private: &str) -> Result<()> {
         .mode(0o600)
         .open(file)
         .map_err(|e| format!("cannot create {}: {e}", file.display()))?;
-    writeln!(f, "{comment}\n{private}").map_err(|e| format!("cannot write {}: {e}", file.display()))
+    f.write_all(content.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", file.display()))
 }
 
 const NAME_RULE: &str =
@@ -297,26 +324,61 @@ fn keygen_upgrade(cwd: &Path) -> Result<()> {
         );
     }
     let path = personal_key_file();
+    let mut pre_unlocked: Option<KeyEnv> = None;
     if !path.exists() {
         ensure_personal_key()?;
     } else {
-        let Some(file) = KeyFile::read(&path) else {
-            return fail(format!(
-                "{} holds no age key; move it away, then run: keyko keygen --upgrade",
-                path.display()
-            ));
-        };
-        if !file.has_pq() {
-            let (pq_priv, pq_pub) = generate_key();
-            let old_text = read(&path)?;
-            let updated = format!(
-                "# keyko personal key (post-quantum)\n# public key: {pq_pub}\n{pq_priv}\n\n{old_text}"
-            );
-            write_private_replace(&path, &updated)?;
-            info(&format!(
-                "added a post-quantum key to {} above your legacy key so unmigrated projects keep opening",
-                path.display()
-            ));
+        let raw_text = read(&path)?;
+        if is_encrypted_key_file(&raw_text) {
+            let pass = read_passphrase(&format!("Passphrase for {}: ", path.display()))?;
+            let plain = decrypt_passphrase(&raw_text, &pass)?;
+            let (mut privs, mut pubs) = parse_key_pairs(&plain);
+            if privs.is_empty() {
+                return fail(format!(
+                    "{} holds no age key; move it away, then run: keyko keygen --upgrade",
+                    path.display()
+                ));
+            }
+            if !pubs.iter().any(|k| is_pq_public_key(k)) {
+                let (pq_priv, pq_pub) = generate_key();
+                let updated = zeroize::Zeroizing::new(format!(
+                    "# keyko personal key (post-quantum)\n# public key: {pq_pub}\n{pq_priv}\n\n{}",
+                    plain.as_str()
+                ));
+                let armored = encrypt_passphrase(&updated, &pass)?;
+                write_private_replace(&path, &armored)?;
+                privs.insert(0, zeroize::Zeroizing::new(pq_priv));
+                pubs.insert(0, pq_pub);
+                write(&pub_sidecar(&path), &format!("{}\n", pubs.join("\n")))?;
+                info(&format!(
+                    "added a post-quantum key to {} above your legacy key so unmigrated projects keep opening",
+                    path.display()
+                ));
+            }
+            let joined = privs
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            pre_unlocked = Some(KeyEnv::Keys(joined));
+        } else {
+            let Some(file) = KeyFile::read(&path) else {
+                return fail(format!(
+                    "{} holds no age key; move it away, then run: keyko keygen --upgrade",
+                    path.display()
+                ));
+            };
+            if !file.has_pq() {
+                let (pq_priv, pq_pub) = generate_key();
+                let updated = format!(
+                    "# keyko personal key (post-quantum)\n# public key: {pq_pub}\n{pq_priv}\n\n{raw_text}"
+                );
+                write_private_replace(&path, &updated)?;
+                info(&format!(
+                    "added a post-quantum key to {} above your legacy key so unmigrated projects keep opening",
+                    path.display()
+                ));
+            }
         }
     }
     let file = KeyFile::read(&path).ok_or_else(|| format!("cannot read {}", path.display()))?;
@@ -329,7 +391,7 @@ fn keygen_upgrade(cwd: &Path) -> Result<()> {
         match mine.person {
             Some((name, current_key)) if !is_pq_public_key(&current_key) => {
                 let ctx = Ctx { project };
-                match ctx.add_person(&name, Some(&pq_pub), &[], None, None) {
+                match ctx.add_person(&name, Some(&pq_pub), &[], None, pre_unlocked) {
                     Ok(Some(added)) => {
                         info(&format!(
                             "upgraded {name} in {} to a post-quantum key; re-encrypted {} files with new data keys. Commit and push secrets/",
@@ -370,6 +432,66 @@ fn keygen_upgrade(cwd: &Path) -> Result<()> {
             "Run `keyko keygen --upgrade` inside each project you belong to in order to migrate it."
         );
     }
+    Ok(())
+}
+
+/// Encrypts an existing key file with a passphrase and writes a `.pub` sidecar.
+fn keygen_lock(out: Option<PathBuf>) -> Result<()> {
+    if crate::keys::is_agent() {
+        return fail("agents cannot lock key files; ask the user to run it: keyko keygen --lock");
+    }
+    let path = out.unwrap_or_else(personal_key_file);
+    let text = zeroize::Zeroizing::new(read(&path)?);
+    if is_encrypted_key_file(&text) {
+        return fail(format!(
+            "{} is already passphrase-protected",
+            path.display()
+        ));
+    }
+    let (privs, pubs) = parse_key_pairs(&text);
+    if privs.is_empty() {
+        return fail(format!("{} holds no valid age key", path.display()));
+    }
+    let pass = read_new_passphrase(&format!("Passphrase for {}: ", path.display()))?;
+    let armored = encrypt_passphrase(&text, &pass)?;
+    write_private_replace(&path, &armored)?;
+    let sidecar = pub_sidecar(&path);
+    write(&sidecar, &format!("{}\n", pubs.join("\n")))?;
+    info(&format!(
+        "encrypted {} with a passphrase (public keys in {})",
+        path.display(),
+        sidecar.display()
+    ));
+    Ok(())
+}
+
+/// Decrypts a passphrase-protected key file back to plaintext mode 0600 and removes its `.pub` sidecar.
+fn keygen_unlock(out: Option<PathBuf>) -> Result<()> {
+    if crate::keys::is_agent() {
+        return fail(
+            "agents cannot unlock key files; ask the user to run it: keyko keygen --unlock",
+        );
+    }
+    let path = out.unwrap_or_else(personal_key_file);
+    let text = read(&path)?;
+    if !is_encrypted_key_file(&text) {
+        return fail(format!("{} is not passphrase-protected", path.display()));
+    }
+    let pass = read_passphrase(&format!("Passphrase for {}: ", path.display()))?;
+    let plain = decrypt_passphrase(&text, &pass)?;
+    let (privs, _) = parse_key_pairs(&plain);
+    if privs.is_empty() {
+        return fail(format!("{} holds no valid age key", path.display()));
+    }
+    write_private_replace(&path, &plain)?;
+    let sidecar = pub_sidecar(&path);
+    if sidecar.exists() {
+        let _ = std::fs::remove_file(&sidecar);
+    }
+    info(&format!(
+        "decrypted {} (now stored unencrypted with mode 0600)",
+        path.display()
+    ));
     Ok(())
 }
 
@@ -1289,7 +1411,12 @@ impl Ctx {
         Ok(())
     }
 
-    fn keygen_break_glass(&self, out: Option<PathBuf>) -> Result<()> {
+    fn keygen_break_glass(&self, out: Option<PathBuf>, passphrase: bool) -> Result<()> {
+        if passphrase && crate::keys::is_agent() {
+            return fail(
+                "agents cannot create passphrase-protected keys; ask the user to run it: keyko keygen --passphrase",
+            );
+        }
         let file = out.unwrap_or_else(|| Keys::new(&self.project).break_glass_file());
         if file.exists() {
             return fail(format!("{} already exists", file.display()));
@@ -1303,11 +1430,16 @@ impl Ctx {
             }
         }
         let (private, public) = generate_key();
-        write_private(
-            &file,
-            &format!("# keyko break-glass key\n# public key: {public}"),
-            &private,
-        )?;
+        let comment = format!("# keyko break-glass key\n# public key: {public}");
+        if passphrase {
+            let pass = read_new_passphrase(&format!("Passphrase for {}: ", file.display()))?;
+            let plain = zeroize::Zeroizing::new(format!("{comment}\n{private}\n"));
+            let armored = encrypt_passphrase(&plain, &pass)?;
+            write_private_new(&file, &armored)?;
+            write(&pub_sidecar(&file), &format!("{public}\n"))?;
+        } else {
+            write_private(&file, &comment, &private)?;
+        }
         println!(
             "Created {}. Its public key, for break_glass in secrets/config.toml:",
             file.display()

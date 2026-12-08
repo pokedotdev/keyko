@@ -52,6 +52,7 @@ toml = "1.2.1"
 toml_edit = "0.25.19"
 # The resolver hook (http.rs) is ureq's unversioned API, which may change in any release.
 ureq = "=3.5.1"
+zeroize = "1"
 
 [dev-dependencies]
 age = { version = "0.13", default-features = false, features = ["legacy"] }

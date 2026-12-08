@@ -164,8 +164,17 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
         /// Upgrade your personal key to post-quantum hybrid (keeping any legacy key below it).
-        #[arg(long, conflicts_with_all = ["level", "out", "deploy", "yes"])]
+        #[arg(long, conflicts_with_all = ["level", "out", "deploy", "yes", "lock", "unlock", "passphrase"])]
         upgrade: bool,
+        /// Encrypt a key file with a passphrase (`--out`, or your personal key file).
+        #[arg(long, conflicts_with_all = ["level", "deploy", "yes", "upgrade", "unlock", "passphrase"])]
+        lock: bool,
+        /// Decrypt a passphrase-protected key file back to plaintext (`--out`, or your personal key file).
+        #[arg(long, conflicts_with_all = ["level", "deploy", "yes", "upgrade", "lock", "passphrase"])]
+        unlock: bool,
+        /// Protect a newly created break-glass key file with a passphrase.
+        #[arg(long, conflicts_with_all = ["level", "upgrade", "lock", "unlock"])]
+        passphrase: bool,
     },
     /// Replace a level's key: new key pair, files re-encrypted with new data keys.
     RotateLevel {

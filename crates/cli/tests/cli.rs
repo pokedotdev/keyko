@@ -2312,3 +2312,121 @@ fn warns_when_private_key_file_is_too_permissive() {
     assert!(strict.ok(), "{}", strict.stderr);
     assert!(!strict.stderr.contains("permissions"), "{}", strict.stderr);
 }
+
+#[test]
+fn locks_and_unlocks_personal_key_with_passphrase() {
+    if !has_sops() {
+        return;
+    }
+    let alice = key();
+    let repo = Repo::new();
+    std::fs::write(repo.path("secrets/config.toml"), people_config(&alice)).unwrap();
+    let alice_file = key_file(&repo, "alice", &alice);
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&alice_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let as_alice = [
+        ("KEYKO_KEY_FILE", alice_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    repo.set_as("dev", "A", "secret_a", &as_alice);
+
+    // Lock the personal key file with a passphrase.
+    let mut with_pass = as_alice.to_vec();
+    with_pass.push(("KEYKO_PASSPHRASE", "test-passphrase"));
+    let lock = repo.run_env(&["keygen", "--lock"], "", &with_pass);
+    assert!(lock.ok(), "{}", lock.stderr);
+    let locked_text = std::fs::read_to_string(&alice_file).unwrap();
+    assert!(locked_text.starts_with("-----BEGIN AGE ENCRYPTED FILE-----"));
+    assert!(!locked_text.contains("AGE-SECRET-KEY-"));
+    assert_eq!(
+        std::fs::metadata(&alice_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let sidecar = format!("{alice_file}.pub");
+    assert_eq!(
+        std::fs::read_to_string(&sidecar).unwrap().trim(),
+        alice.public
+    );
+
+    // whoami reads the public sidecar without needing KEYKO_PASSPHRASE.
+    let who = repo.run_env(&["whoami"], "", &as_alice);
+    assert!(who.ok(), "{}", who.stderr);
+    assert!(who.stdout.contains("person: alice"), "{}", who.stdout);
+
+    // Opening secrets requires the right passphrase, and agents cannot unlock it.
+    assert!(
+        !repo
+            .run_env(&["run", "dev", "--", "true"], "", &as_alice)
+            .ok()
+    );
+    let mut wrong_pass = as_alice.to_vec();
+    wrong_pass.push(("KEYKO_PASSPHRASE", "wrong"));
+    assert!(
+        !repo
+            .run_env(&["run", "dev", "--", "true"], "", &wrong_pass)
+            .ok()
+    );
+    assert_eq!(repo.value("dev", "A", &with_pass).stdout, "secret_a");
+
+    let mut agent_pass = with_pass.clone();
+    agent_pass.push(("CLAUDECODE", "1"));
+    let agent = repo.run_env(&["run", "dev", "--", "true"], "", &agent_pass);
+    assert!(!agent.ok());
+    assert!(
+        agent.stderr.contains("agents cannot unlock it"),
+        "{}",
+        agent.stderr
+    );
+
+    // Unlock restores plaintext mode 0600 and removes the .pub sidecar.
+    let unlock = repo.run_env(&["keygen", "--unlock"], "", &with_pass);
+    assert!(unlock.ok(), "{}", unlock.stderr);
+    let unlocked_text = std::fs::read_to_string(&alice_file).unwrap();
+    assert!(unlocked_text.contains("AGE-SECRET-KEY-"));
+    assert!(!std::path::Path::new(&sidecar).exists());
+    assert_eq!(
+        std::fs::metadata(&alice_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(repo.value("dev", "A", &as_alice).stdout, "secret_a");
+
+    // Break-glass key created with --passphrase creates an armored key + .pub sidecar and opens files.
+    let bg_repo = Repo::new();
+    let bg_path = bg_repo.path(".age/key.txt");
+    let bg_gen = bg_repo.run_env(
+        &["keygen", "--passphrase", "--out", bg_path.to_str().unwrap()],
+        "",
+        &[("KEYKO_PASSPHRASE", "bg-secret")],
+    );
+    assert!(bg_gen.ok(), "{}", bg_gen.stderr);
+    let bg_pub = bg_gen.stdout.lines().last().unwrap().trim().to_string();
+    assert!(bg_pub.starts_with("age1pq1"));
+    assert!(
+        std::fs::read_to_string(&bg_path)
+            .unwrap()
+            .starts_with("-----BEGIN AGE ENCRYPTED FILE-----")
+    );
+    let bg_sidecar = bg_repo.path(".age/key.txt.pub");
+    assert_eq!(std::fs::read_to_string(&bg_sidecar).unwrap().trim(), bg_pub);
+    let cfg = bg_repo
+        .read("secrets/config.toml")
+        .replace(&bg_repo.break_glass.public, &bg_pub);
+    std::fs::write(bg_repo.path("secrets/config.toml"), cfg).unwrap();
+    bg_repo.set("production/api", "S", "topsecret");
+
+    let mut cmd = bg_repo.command(
+        &[
+            "run",
+            "production/api",
+            "--",
+            "sh",
+            "-c",
+            "printf %s \"$S\"",
+        ],
+        &[("KEYKO_SERVER", "off"), ("KEYKO_PASSPHRASE", "bg-secret")],
+    );
+    cmd.env_remove("KEYKO_BREAK_GLASS_KEY_FILE");
+    let opened: Run = cmd.output().unwrap().into();
+    assert!(opened.ok(), "{}", opened.stderr);
+    assert_eq!(opened.stdout, "topsecret");
+}

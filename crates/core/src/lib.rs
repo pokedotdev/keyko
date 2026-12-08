@@ -274,6 +274,64 @@ pub fn short_public_key(key: &str) -> String {
     format!("{}...{}", &key[..16], &key[key.len() - 8..])
 }
 
+/// Header of an ASCII-armored age-encrypted file (e.g. a locked key file).
+pub const ARMOR_HEADER: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
+
+/// Whether text is an ASCII-armored age-encrypted file.
+pub fn is_encrypted_key_file(text: &str) -> bool {
+    text.trim_start().starts_with(ARMOR_HEADER)
+}
+
+/// Encrypts `plaintext` with a user passphrase using age scrypt and ASCII armor.
+pub fn encrypt_passphrase(plaintext: &str, passphrase: &str) -> Result<String, String> {
+    use std::io::Write;
+    let encryptor =
+        age::Encryptor::with_user_passphrase(secrecy::SecretString::from(passphrase.to_owned()));
+    let mut out = Vec::new();
+    let armor = age::armor::ArmoredWriter::wrap_output(&mut out, age::armor::Format::AsciiArmor)
+        .map_err(|e| format!("cannot initialize armored writer: {e}"))?;
+    let mut writer = encryptor
+        .wrap_output(armor)
+        .map_err(|e| format!("cannot encrypt key file: {e}"))?;
+    writer
+        .write_all(plaintext.as_bytes())
+        .map_err(|e| format!("cannot write encrypted key file: {e}"))?;
+    let armor = writer
+        .finish()
+        .map_err(|e| format!("cannot finish encrypted key file: {e}"))?;
+    armor
+        .finish()
+        .map_err(|e| format!("cannot finish armored key file: {e}"))?;
+    String::from_utf8(out).map_err(|_| "armored output is not UTF-8".to_string())
+}
+
+/// Decrypts an ASCII-armored passphrase-encrypted age file.
+pub fn decrypt_passphrase(
+    armored: &str,
+    passphrase: &str,
+) -> Result<zeroize::Zeroizing<String>, String> {
+    use std::io::Read;
+    let reader = age::armor::ArmoredReader::new(armored.as_bytes());
+    let decryptor =
+        age::Decryptor::new(reader).map_err(|e| format!("cannot read encrypted key file: {e}"))?;
+    let identity = age::scrypt::Identity::new(secrecy::SecretString::from(passphrase.to_owned()));
+    let mut stream = decryptor
+        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .map_err(|e| format!("cannot decrypt key file (wrong passphrase?): {e}"))?;
+    let mut plain = zeroize::Zeroizing::new(Vec::new());
+    stream
+        .read_to_end(&mut plain)
+        .map_err(|e| format!("cannot read decrypted key file: {e}"))?;
+    match String::from_utf8(std::mem::take(&mut *plain)) {
+        Ok(s) => Ok(zeroize::Zeroizing::new(s)),
+        Err(e) => {
+            let mut bad = e.into_bytes();
+            zeroize::Zeroize::zeroize(&mut bad);
+            Err("decrypted key file is not UTF-8".to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,5 +427,17 @@ mod tests {
 
         assert_eq!(public_key_of("nope"), None);
         assert!(!is_public_key("nope"));
+    }
+
+    #[test]
+    fn passphrase_round_trip() {
+        let (_, public) = generate_key();
+        let plain = format!("# comment\n# public key: {public}\nsecret\n");
+        let armored = encrypt_passphrase(&plain, "correct horse battery staple").unwrap();
+        assert!(is_encrypted_key_file(&armored));
+        assert!(!armored.contains("secret"));
+        let decrypted = decrypt_passphrase(&armored, "correct horse battery staple").unwrap();
+        assert_eq!(decrypted.as_str(), plain);
+        assert!(decrypt_passphrase(&armored, "wrong passphrase").is_err());
     }
 }
