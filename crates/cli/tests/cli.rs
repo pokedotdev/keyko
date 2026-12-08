@@ -2448,3 +2448,115 @@ fn refuses_plain_http_key_server_outside_loopback() {
         r.stderr
     );
 }
+
+#[test]
+fn warns_when_secret_exceeds_max_age_days() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    std::fs::write(
+        repo.path("secrets/config.toml"),
+        format!("max_age_days = 90\n{}", repo.config("")),
+    )
+    .unwrap();
+    repo.set("dev", "A", "1");
+
+    let fresh = repo.run(&["check"]);
+    assert!(fresh.ok(), "{}", fresh.stderr);
+    assert!(!fresh.stderr.contains("max_age_days"), "{}", fresh.stderr);
+
+    let env_text = repo.read("secrets/dev.env");
+    let stale_line = env_text
+        .lines()
+        .find(|l| l.starts_with("sops_lastmodified="))
+        .unwrap()
+        .to_string();
+    std::fs::write(
+        repo.path("secrets/dev.env"),
+        env_text.replace(&stale_line, "sops_lastmodified=2020-01-01T00:00:00Z"),
+    )
+    .unwrap();
+
+    let stale = repo.run(&["check"]);
+    assert!(stale.ok(), "{}", stale.stderr);
+    assert!(
+        stale.stderr.contains("max_age_days = 90") && stale.stderr.contains("keyko rekey --rotate"),
+        "{}",
+        stale.stderr
+    );
+}
+
+#[test]
+fn installs_pre_commit_hook_that_blocks_unencrypted_secrets() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    repo.set("dev", "A", "1");
+
+    // Agents cannot install git hooks.
+    let agent = repo.run_env(&["install-hook"], "", &[("CLAUDECODE", "1")]);
+    assert!(!agent.ok());
+    assert!(
+        agent.stderr.contains("agents cannot install git hooks"),
+        "{}",
+        agent.stderr
+    );
+
+    let install = repo.run(&["install-hook"]);
+    assert!(install.ok(), "{}", install.stderr);
+    let hook = repo.path(".git/hooks/pre-commit");
+    assert!(hook.is_file());
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&hook).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    let bin_dir = Path::new(env!("CARGO_BIN_EXE_keyko")).parent().unwrap();
+    let path = std::env::join_paths(std::iter::once(bin_dir.to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+    let run_git = |args: &[&str]| -> Run {
+        Command::new("git")
+            .args(args)
+            .current_dir(&repo.root)
+            .envs(GIT_ENV)
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+            .into()
+    };
+
+    // Plaintext file under secrets/ is blocked by the hook.
+    std::fs::write(repo.path("secrets/leak.env"), "SECRET=plain\n").unwrap();
+    assert!(run_git(&["add", "secrets"]).ok());
+    let blocked = run_git(&["commit", "-q", "-m", "leak"]);
+    assert!(!blocked.ok(), "{}", blocked.all());
+    assert!(
+        blocked.stderr.contains("is not encrypted with sops"),
+        "{}",
+        blocked.stderr
+    );
+
+    // Removing the plaintext file lets the commit pass.
+    std::fs::remove_file(repo.path("secrets/leak.env")).unwrap();
+    assert!(run_git(&["add", "-A", "secrets"]).ok());
+    let ok_commit = run_git(&["commit", "-q", "-m", "ok"]);
+    assert!(ok_commit.ok(), "{}", ok_commit.all());
+
+    // Custom existing hook is preserved unless --force is passed.
+    std::fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+    let refused = repo.run(&["install-hook"]);
+    assert!(!refused.ok());
+    assert!(refused.stderr.contains("--force"), "{}", refused.stderr);
+    let forced = repo.run(&["install-hook", "--force"]);
+    assert!(forced.ok(), "{}", forced.stderr);
+    assert!(
+        std::fs::read_to_string(&hook)
+            .unwrap()
+            .contains("# keyko pre-commit hook")
+    );
+}

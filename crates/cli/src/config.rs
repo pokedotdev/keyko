@@ -23,6 +23,9 @@ pub struct Config {
     /// Require post-quantum hybrid age keys (`age1pq1...`) for all recipients.
     #[serde(default)]
     pub require_pq: bool,
+    /// Warn in `keyko check` when a file's `sops_lastmodified` is older than this many days.
+    #[serde(default)]
+    pub max_age_days: Option<u32>,
     /// The key server, e.g. `https://keyko.example.ts.net`. Without one, people use the
     /// break-glass key file.
     #[serde(default)]
@@ -220,6 +223,9 @@ impl Config {
         }
         if !self.auto.contains("{env}") || !self.auto.ends_with(".env") {
             return fail(at("auto must contain {env} and end with .env".into()));
+        }
+        if self.max_age_days == Some(0) {
+            return fail(at("max_age_days must be at least 1".into()));
         }
         Ok(())
     }

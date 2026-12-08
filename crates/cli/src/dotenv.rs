@@ -97,6 +97,12 @@ pub fn get_var<'a>(text: &'a str, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v)
 }
 
+/// The `YYYY-MM-DD` date from `sops_lastmodified=...`, if present.
+pub fn last_modified_date(text: &str) -> Option<&str> {
+    let val = get_var(text, "sops_lastmodified")?;
+    (val.len() >= 10 && val.is_ascii()).then(|| &val[..10])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +140,13 @@ mod tests {
         assert_eq!(set_var("A=1\nB=2", "B", "3"), "A=1\nB=3");
         assert_eq!(set_var("A=1", "B", "3"), "A=1\nB=3");
         assert_eq!(set_var("", "B", "3"), "B=3");
+    }
+
+    #[test]
+    fn reads_last_modified_date() {
+        let text = "A=ENC[...]\nsops_lastmodified=2026-11-13T01:02:03Z\nsops_mac=x\n";
+        assert_eq!(last_modified_date(text), Some("2026-11-13"));
+        assert_eq!(last_modified_date("A=1\n"), None);
+        assert_eq!(last_modified_date("sops_lastmodified=short\n"), None);
     }
 }

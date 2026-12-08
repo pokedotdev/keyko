@@ -25,6 +25,50 @@ use zeroize::Zeroizing;
 const LOGIN_HEADER: &str = "tailscale-user-login";
 const CAPS_HEADER: &str = "tailscale-app-capabilities";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+impl LogFormat {
+    pub fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("text") => Ok(LogFormat::Text),
+            Some("json") => Ok(LogFormat::Json),
+            Some(other) => Err(format!(
+                "KEYKO_LOG_FORMAT must be text or json, got {other:?}"
+            )),
+        }
+    }
+}
+
+enum LogEvent<'a> {
+    Loaded {
+        project: &'a str,
+        level: &'a str,
+        public_keys: &'a [String],
+    },
+    Access {
+        login: &'a str,
+        project: &'a str,
+        levels: &'a BTreeSet<String>,
+    },
+    Fetch {
+        login: &'a str,
+        project: &'a str,
+        given: &'a BTreeSet<String>,
+        denied: &'a BTreeSet<String>,
+    },
+    Startup {
+        listen: SocketAddr,
+        capability: &'a str,
+    },
+    Warning {
+        message: &'a str,
+    },
+}
+
 /// What the server knows: keys per project and level, and how to read grants.
 pub struct Server {
     /// project -> level -> private keys, newest first, comma-joined as clients receive them.
@@ -33,6 +77,7 @@ pub struct Server {
     capabilities: Vec<String>,
     /// Fallback grants by login, for tailnets that cannot forward app capabilities.
     users: BTreeMap<String, Grants>,
+    log_format: LogFormat,
 }
 
 /// project -> levels; `*` stands for every project or every level.
@@ -57,6 +102,15 @@ impl Server {
         vars: impl Iterator<Item = (String, String)>,
         capability: String,
         users: BTreeMap<String, Grants>,
+    ) -> Result<Server, String> {
+        Self::from_env_logged(vars, capability, users, LogFormat::Text)
+    }
+
+    pub fn from_env_logged(
+        vars: impl Iterator<Item = (String, String)>,
+        capability: String,
+        users: BTreeMap<String, Grants>,
+        log_format: LogFormat,
     ) -> Result<Server, String> {
         let mut keys: BTreeMap<String, BTreeMap<String, Zeroizing<String>>> = BTreeMap::new();
         for (var, value) in vars {
@@ -84,7 +138,14 @@ impl Server {
                     }
                 }
             }
-            log(&format!("loaded {project}/{level}: {}", publics.join(", ")));
+            log_event(
+                log_format,
+                LogEvent::Loaded {
+                    project: &project,
+                    level: &level,
+                    public_keys: &publics,
+                },
+            );
             keys.entry(project)
                 .or_default()
                 .insert(level, Zeroizing::new(list.join(",")));
@@ -97,6 +158,7 @@ impl Server {
             keys,
             capabilities,
             users,
+            log_format,
         })
     }
 
@@ -138,7 +200,12 @@ impl Server {
                 for value in parsed.get(capability).into_iter().flatten() {
                     match serde_json::from_value::<CapValue>(value.clone()) {
                         Ok(v) => grants.push(v.projects),
-                        Err(_) => log(&format!("ignoring a malformed {capability} grant")),
+                        Err(_) => log_event(
+                            self.log_format,
+                            LogEvent::Warning {
+                                message: &format!("ignoring a malformed {capability} grant"),
+                            },
+                        ),
                     }
                 }
             }
@@ -178,11 +245,96 @@ fn error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
-fn log(message: &str) {
-    println!(
-        "{} {message}",
-        humantime::format_rfc3339_seconds(SystemTime::now())
-    );
+fn format_log_line(ts: &str, format: LogFormat, event: LogEvent<'_>) -> String {
+    match format {
+        LogFormat::Text => match event {
+            LogEvent::Loaded {
+                project,
+                level,
+                public_keys,
+            } => format!("{ts} loaded {project}/{level}: {}", public_keys.join(", ")),
+            LogEvent::Access {
+                login,
+                project,
+                levels,
+            } => format!(
+                "{ts} access login={login} project={project} levels={}",
+                join(levels)
+            ),
+            LogEvent::Fetch {
+                login,
+                project,
+                given,
+                denied,
+            } => format!(
+                "{ts} fetch login={login} project={project} given={} denied={}",
+                join(given),
+                join(denied)
+            ),
+            LogEvent::Startup { listen, capability } => {
+                format!("{ts} listening on {listen}, reading grants of {capability}")
+            }
+            LogEvent::Warning { message } => format!("{ts} warning: {message}"),
+        },
+        LogFormat::Json => match event {
+            LogEvent::Loaded {
+                project,
+                level,
+                public_keys,
+            } => serde_json::json!({
+                "ts": ts,
+                "event": "loaded",
+                "project": project,
+                "level": level,
+                "public_keys": public_keys,
+            })
+            .to_string(),
+            LogEvent::Access {
+                login,
+                project,
+                levels,
+            } => serde_json::json!({
+                "ts": ts,
+                "event": "access",
+                "login": login,
+                "project": project,
+                "levels": levels,
+            })
+            .to_string(),
+            LogEvent::Fetch {
+                login,
+                project,
+                given,
+                denied,
+            } => serde_json::json!({
+                "ts": ts,
+                "event": "fetch",
+                "login": login,
+                "project": project,
+                "given": given,
+                "denied": denied,
+            })
+            .to_string(),
+            LogEvent::Startup { listen, capability } => serde_json::json!({
+                "ts": ts,
+                "event": "startup",
+                "listen": listen.to_string(),
+                "capability": capability,
+            })
+            .to_string(),
+            LogEvent::Warning { message } => serde_json::json!({
+                "ts": ts,
+                "event": "warning",
+                "message": message,
+            })
+            .to_string(),
+        },
+    }
+}
+
+fn log_event(format: LogFormat, event: LogEvent<'_>) {
+    let ts = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
+    println!("{}", format_log_line(&ts, format, event));
 }
 
 fn check_project(project: &str) -> Result<(), Response> {
@@ -204,10 +356,14 @@ async fn access(
     match server.granted(&headers, &project) {
         Err(r) => r,
         Ok((login, levels)) => {
-            log(&format!(
-                "access login={login} project={project} levels={}",
-                join(&levels)
-            ));
+            log_event(
+                server.log_format,
+                LogEvent::Access {
+                    login: &login,
+                    project: &project,
+                    levels: &levels,
+                },
+            );
             Json(AccessResponse {
                 project,
                 login,
@@ -251,11 +407,15 @@ async fn keys(
     let given: BTreeSet<String> = requested.intersection(&granted).cloned().collect();
     let denied: BTreeSet<String> = requested.difference(&granted).cloned().collect();
     // Who fetched which levels, and when; never a key.
-    log(&format!(
-        "fetch login={login} project={project} given={} denied={}",
-        join(&given),
-        join(&denied)
-    ));
+    log_event(
+        server.log_format,
+        LogEvent::Fetch {
+            login: &login,
+            project: &project,
+            given: &given,
+            denied: &denied,
+        },
+    );
     if given.is_empty() {
         return error(
             StatusCode::FORBIDDEN,
@@ -288,9 +448,16 @@ fn env(name: &str) -> Option<String> {
 }
 
 fn main() {
+    let log_format =
+        LogFormat::parse(env("KEYKO_LOG_FORMAT").as_deref()).unwrap_or(LogFormat::Text);
     // SAFETY: before the runtime starts, so no other thread exists.
     for (old, new) in unsafe { keyko_core::adopt_old_env_names() } {
-        log(&format!("{old} is now {new}; rename it"));
+        log_event(
+            log_format,
+            LogEvent::Warning {
+                message: &format!("{old} is now {new}; rename it"),
+            },
+        );
     }
     run();
 }
@@ -323,13 +490,23 @@ async fn serve() -> Result<(), String> {
                 .users
         }
     };
-    let server = Server::from_env(std::env::vars(), capability.clone(), users)?;
+    let log_format = LogFormat::parse(env("KEYKO_LOG_FORMAT").as_deref())?;
+    let server = Server::from_env_logged(std::env::vars(), capability.clone(), users, log_format)?;
     if server.keys.is_empty() {
-        log("warning: no KEYKO_KEY__<PROJECT>__<LEVEL> variables; every request will be refused");
+        log_event(
+            log_format,
+            LogEvent::Warning {
+                message: "no KEYKO_KEY__<PROJECT>__<LEVEL> variables; every request will be refused",
+            },
+        );
     }
-    log(&format!(
-        "listening on {listen}, reading grants of {capability}"
-    ));
+    log_event(
+        log_format,
+        LogEvent::Startup {
+            listen,
+            capability: &capability,
+        },
+    );
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
@@ -540,5 +717,49 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["keys"]["dev"], format!("{pq_priv},{legacy_priv}"));
         assert_eq!(body["keys"]["legacy"], legacy_priv);
+    }
+
+    #[test]
+    fn formats_json_audit_logs_without_private_keys() {
+        assert_eq!(LogFormat::parse(None).unwrap(), LogFormat::Text);
+        assert_eq!(LogFormat::parse(Some("text")).unwrap(), LogFormat::Text);
+        assert_eq!(LogFormat::parse(Some("json")).unwrap(), LogFormat::Json);
+        assert!(LogFormat::parse(Some("yaml")).is_err());
+
+        let (priv_key, pub_key) = keyko_core::generate_key();
+        let short_pub = short_public_key(&pub_key);
+        let given = BTreeSet::from(["dev".to_string()]);
+        let denied = BTreeSet::from(["production".to_string()]);
+        let fetch_line = format_log_line(
+            "2026-12-07T00:00:00Z",
+            LogFormat::Json,
+            LogEvent::Fetch {
+                login: "alice@example.com",
+                project: "myapp",
+                given: &given,
+                denied: &denied,
+            },
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&fetch_line).unwrap();
+        assert_eq!(parsed["ts"], "2026-12-07T00:00:00Z");
+        assert_eq!(parsed["event"], "fetch");
+        assert_eq!(parsed["login"], "alice@example.com");
+        assert_eq!(parsed["project"], "myapp");
+        assert_eq!(parsed["given"], serde_json::json!(["dev"]));
+        assert_eq!(parsed["denied"], serde_json::json!(["production"]));
+        assert!(!fetch_line.contains(&priv_key));
+
+        let loaded_line = format_log_line(
+            "2026-12-07T00:00:00Z",
+            LogFormat::Json,
+            LogEvent::Loaded {
+                project: "myapp",
+                level: "dev",
+                public_keys: std::slice::from_ref(&short_pub),
+            },
+        );
+        let loaded: serde_json::Value = serde_json::from_str(&loaded_line).unwrap();
+        assert_eq!(loaded["event"], "loaded");
+        assert!(!loaded_line.contains(&priv_key));
     }
 }

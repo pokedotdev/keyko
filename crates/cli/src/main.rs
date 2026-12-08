@@ -190,6 +190,12 @@ enum Cmd {
     },
     /// Who the key server sees you as, and which levels it gives you.
     Whoami,
+    /// Install a git pre-commit hook that runs `keyko check` when `secrets/` changes.
+    InstallHook {
+        /// Replace an existing pre-commit hook that was not created by keyko.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]

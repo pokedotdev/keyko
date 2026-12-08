@@ -124,6 +124,7 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
             yes,
         } => ctx.rotate_level(&level, out, deploy, yes),
         Cmd::Whoami => ctx.whoami(),
+        Cmd::InstallHook { force } => ctx.install_hook(force),
     }
 }
 
@@ -978,6 +979,17 @@ impl Ctx {
                     crate::warn(&msg);
                 }
             }
+            if let Some(max_days) = self.config().max_age_days
+                && let Some(day) =
+                    dotenv::last_modified_date(&text).and_then(crate::config::days_from_date)
+            {
+                let age = crate::config::today() - day;
+                if age > max_days as i64 {
+                    crate::warn(&format!(
+                        "{show} was last encrypted {age} days ago (max_age_days = {max_days}); consider running keyko rekey --rotate and rotating long-lived secrets"
+                    ));
+                }
+            }
         }
         let reason = if self.config().require_pq {
             " (require_pq = true)"
@@ -1734,6 +1746,52 @@ impl Ctx {
                 keyko_core::AGENT_LEVEL
             );
         }
+        Ok(())
+    }
+
+    fn install_hook(&self, force: bool) -> Result<()> {
+        self.refuse_agent("install git hooks")?;
+        let Some(git) = Git::of(&self.project) else {
+            return fail("not a git repository");
+        };
+        let hooks_dir = PathBuf::from(
+            git.run(&["rev-parse", "--path-format=absolute", "--git-path", "hooks"])?
+                .trim(),
+        );
+        std::fs::create_dir_all(&hooks_dir)
+            .map_err(|e| format!("cannot create {}: {e}", hooks_dir.display()))?;
+        const MARKER: &str = "# keyko pre-commit hook";
+        let hook = hooks_dir.join("pre-commit");
+        if hook.exists() && !force {
+            let existing = read(&hook)?;
+            if !existing.contains(MARKER) {
+                return fail(format!(
+                    "{} already exists and was not created by keyko; pass --force to replace it, or add:\n\n  if git diff --cached --name-only -- secrets/ | grep -q .; then\n    keyko check\n  fi",
+                    hook.display()
+                ));
+            }
+        }
+        let script = format!(
+            "#!/bin/sh\n{MARKER}\nset -e\nif git diff --cached --name-only -- secrets/ | grep -q .; then\n  keyko check\nfi\n"
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".pre-commit.")
+            .tempfile_in(&hooks_dir)
+            .map_err(|e| {
+                format!(
+                    "cannot create temporary hook in {}: {e}",
+                    hooks_dir.display()
+                )
+            })?;
+        tmp.write_all(script.as_bytes())
+            .and_then(|_| tmp.as_file().sync_all())
+            .map_err(|e| format!("cannot write {}: {e}", tmp.path().display()))?;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("cannot set permissions on {}: {e}", tmp.path().display()))?;
+        tmp.persist(&hook)
+            .map_err(|e| format!("cannot install {}: {}", hook.display(), e.error))?;
+        info(&format!("installed pre-commit hook at {}", hook.display()));
         Ok(())
     }
 
