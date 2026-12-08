@@ -43,6 +43,20 @@ Personal key management (`keygen --upgrade`, `--lock`, `--unlock`, `--passphrase
 ## How an agent gets access
 
 - **On your machine** it uses what you use: your key, or your tailnet login. Nothing to set up. If you have neither, the agent can run `keyko join` and hand you the command it prints.
+- **With 1Password / `key_cmd` (zero human prompts):** keep your personal key in 1Password via `key_cmd` in `~/.config/keyko/config.toml` and give agents a dedicated `dev`-only key file via `agent_key_file`:
+
+  ```bash
+  KEYKO_KEY_FILE=~/.config/keyko/agent-key.txt keyko join agent   # prints: keyko people add agent age1pq1... --levels dev
+  keyko people add agent age1pq1... --levels dev                  # then commit and push
+  ```
+
+  ```toml
+  # ~/.config/keyko/config.toml (chmod 600)
+  key_cmd = ["op", "read", "op://Private/keyko/private-key"]
+  agent_key_file = "~/.config/keyko/agent-key.txt"
+  ```
+
+  Agents open `dev` with zero biometric prompts and are cryptographically unable to decrypt higher levels, while your personal key stays in 1Password. (`key_cmd` is blocked in agent mode by default unless `allow_agent_key_cmd = true` is set.)
 - **Without your key** (a cloud sandbox, a shared runner), give it a key of its own that only opens the levels it should access (e.g. `dev`). That key opens nothing else, so this one is a cryptographic boundary:
 
   ```bash

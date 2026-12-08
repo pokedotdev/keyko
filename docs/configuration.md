@@ -135,3 +135,23 @@ id = "<composeId>"
 ```
 
 Elsewhere, use `run` to hand the values to your platform's own CLI or deploy script, which read them from their environment (`keyko run production/api -- ./deploy.sh`), and place level keys with `--out FILE`.
+
+## User-local configuration (`~/.config/keyko/config.toml`)
+
+Personal key settings live in `$XDG_CONFIG_HOME/keyko/config.toml` (defaults to `~/.config/keyko/config.toml`) and are never committed to git. Set permissions to `0600` (`chmod 600 ~/.config/keyko/config.toml`); keyko refuses group- or world-writable config files and symlinks.
+
+```toml
+# ~/.config/keyko/config.toml
+# External command that prints your age private key(s) on stdout (argv list recommended, or shell string).
+# Works with 1Password (`op`), Bitwarden (`bw`), macOS Keychain, GNOME Keyring, pass, etc.
+key_cmd = ["op", "read", "op://Private/keyko/private-key"]
+
+# Optional: dedicated low-privilege key file used automatically in agent mode (e.g. dev-only key).
+agent_key_file = "~/.config/keyko/agent-key.txt"
+
+# Optional: allow coding agents to invoke key_cmd (default: false).
+allow_agent_key_cmd = false
+```
+
+- **Auto-cached public key:** the first time `key_cmd` runs, keyko caches the derived public key(s) in `~/.config/keyko/key_cmd.pub` alongside a SHA-256 hash of `key_cmd`. Metadata commands (`whoami`, `people`, `audit`) and key-server-backed runs use that cache without invoking `key_cmd` again; changing `key_cmd` invalidates it automatically.
+- **Environment overrides:** `KEYKO_KEY_CMD` (shell string) and `KEYKO_AGENT_KEY_FILE` override the corresponding user config fields. Explicit `KEYKO_KEY_FILE` takes precedence over `key_cmd` and `agent_key_file` from config; `SOPS_AGE_KEY` / `SOPS_AGE_KEY_FILE` take precedence over everything.
