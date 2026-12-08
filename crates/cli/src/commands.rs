@@ -931,121 +931,13 @@ impl Ctx {
 
     fn check(&self, strict: bool) -> Result<()> {
         let mut failed = false;
-        let mut problem = |m: String| {
-            eprintln!("keyko: {m}");
-            failed = true;
-        };
-        let enforce_pq = strict || self.config().require_pq;
-        let p = &self.project;
-        for file in p.all_files() {
-            let (rel, show) = (p.rel(&file), p.show(&file));
-            let text = read(&file)?;
-            let pairs = dotenv::pairs(&text);
-            if !pairs.iter().any(|(n, _)| *n == "sops_mac") {
-                problem(format!("{show} is not encrypted with sops"));
-                continue;
-            }
-            if pairs
-                .iter()
-                .any(|(n, v)| !n.starts_with("sops_") && !v.starts_with("ENC["))
-            {
-                problem(format!("{show} has a value that is not encrypted"));
-            }
-            let have: BTreeSet<String> = dotenv::recipients(&text).into_iter().collect();
-            match self.config().recipients_for(&rel) {
-                Err(e) => problem(e),
-                Ok(want) => {
-                    let want: BTreeSet<String> = want.into_iter().map(|(k, _)| k).collect();
-                    if want != have {
-                        problem(format!(
-                            "{show} is not encrypted for its recipients in secrets/config.toml; run keyko rekey"
-                        ));
-                    }
+        for finding in inspect_project(&self.project, strict)? {
+            match finding.severity {
+                CheckSeverity::Error => {
+                    eprintln!("keyko: {}", finding.message);
+                    failed = true;
                 }
-            }
-            let reason = if self.config().require_pq {
-                " (require_pq = true)"
-            } else {
-                ""
-            };
-            for key in have.iter().filter(|k| !is_pq_public_key(k)) {
-                let msg = format!(
-                    "{show} is encrypted for a legacy X25519 key ({}){reason}; migrate to post-quantum keys and run keyko rekey --rotate",
-                    short_public_key(key)
-                );
-                if enforce_pq {
-                    problem(msg);
-                } else {
-                    crate::warn(&msg);
-                }
-            }
-            if let Some(max_days) = self.config().max_age_days
-                && let Some(day) =
-                    dotenv::last_modified_date(&text).and_then(crate::config::days_from_date)
-            {
-                let age = crate::config::today() - day;
-                if age > max_days as i64 {
-                    crate::warn(&format!(
-                        "{show} was last encrypted {age} days ago (max_age_days = {max_days}); consider running keyko rekey --rotate and rotating long-lived secrets"
-                    ));
-                }
-            }
-        }
-        let reason = if self.config().require_pq {
-            " (require_pq = true)"
-        } else {
-            ""
-        };
-        for (label, _) in self.config().legacy_keys() {
-            let msg = format!(
-                "{label} in secrets/config.toml uses a legacy X25519 key{reason}; migrate to post-quantum keys"
-            );
-            if enforce_pq {
-                problem(msg);
-            } else {
-                crate::warn(&msg);
-            }
-        }
-        // An invite code opens its levels until it is used; an old one is likely forgotten.
-        for (name, person) in &self.config().people {
-            if let Some(day) = person
-                .invited
-                .as_deref()
-                .and_then(crate::config::days_from_date)
-                && crate::config::today() - day > INVITE_DAYS
-            {
-                crate::warn(&format!(
-                    "{name} was invited more than {INVITE_DAYS} days ago and has not joined; \
-                     cancel with: keyko people remove {name}"
-                ));
-            }
-        }
-        // Nothing else may live under secrets/: a stray file there is probably a decrypted copy.
-        for file in p.stray_files() {
-            problem(format!("{} is not an encrypted .env file", p.show(&file)));
-        }
-        let have = std::fs::read_to_string(p.sops_path()).unwrap_or_default();
-        match self.config().is_generated_sops_yaml(&have) {
-            Err(e) => problem(e),
-            Ok(false) => problem(
-                "secrets/.sops.yaml does not match secrets/config.toml; run keyko rekey".into(),
-            ),
-            Ok(true) => {}
-        }
-        // Every environment directory must be reachable from a branch.
-        if let Ok(entries) = std::fs::read_dir(&p.dir) {
-            let mut dirs: Vec<String> = entries
-                .flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .collect();
-            dirs.sort();
-            for env in dirs {
-                if !self.config().branches.iter().any(|b| b.env == env) {
-                    problem(format!(
-                        "secrets/{env}/ is not in [[branches]] in secrets/config.toml"
-                    ));
-                }
+                CheckSeverity::Warning => crate::warn(&finding.message),
             }
         }
         if failed {
@@ -2398,6 +2290,193 @@ fn table_position(doc: &toml_edit::DocumentMut, after: &str) -> Option<isize> {
     doc.get(after)
         .and_then(|t| t.as_table())
         .and_then(|t| t.position())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckSeverity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CheckFinding {
+    pub severity: CheckSeverity,
+    pub message: String,
+    #[allow(dead_code)]
+    pub remediation: Option<String>,
+}
+
+/// Runs all offline integrity and policy checks on `project` without modifying files.
+pub(crate) fn inspect_project(project: &Project, strict_pq: bool) -> Result<Vec<CheckFinding>> {
+    let mut findings = Vec::new();
+    let config = &project.config;
+    let enforce_pq = strict_pq || config.require_pq;
+    let pq_reason = if config.require_pq {
+        " (require_pq = true)"
+    } else {
+        ""
+    };
+
+    for file in project.all_files() {
+        let (rel, show) = (project.rel(&file), project.show(&file));
+        let text = read(&file)?;
+        let pairs = dotenv::pairs(&text);
+        if !pairs.iter().any(|(n, _)| *n == "sops_mac") {
+            findings.push(CheckFinding {
+                severity: CheckSeverity::Error,
+                message: format!("{show} is not encrypted with sops"),
+                remediation: None,
+            });
+            continue;
+        }
+        if pairs
+            .iter()
+            .any(|(n, v)| !n.starts_with("sops_") && !v.starts_with("ENC["))
+        {
+            findings.push(CheckFinding {
+                severity: CheckSeverity::Error,
+                message: format!("{show} has a value that is not encrypted"),
+                remediation: None,
+            });
+        }
+        let have: BTreeSet<String> = dotenv::recipients(&text).into_iter().collect();
+        match config.recipients_for(&rel) {
+            Err(message) => findings.push(CheckFinding {
+                severity: CheckSeverity::Error,
+                message,
+                remediation: None,
+            }),
+            Ok(want) => {
+                let want: BTreeSet<String> = want.into_iter().map(|(k, _)| k).collect();
+                if want != have {
+                    findings.push(CheckFinding {
+                        severity: CheckSeverity::Error,
+                        message: format!(
+                            "{show} is not encrypted for its recipients in secrets/config.toml; run keyko rekey"
+                        ),
+                        remediation: Some("keyko rekey".into()),
+                    });
+                }
+            }
+        }
+        for key in have.iter().filter(|k| !is_pq_public_key(k)) {
+            findings.push(CheckFinding {
+                severity: if enforce_pq {
+                    CheckSeverity::Error
+                } else {
+                    CheckSeverity::Warning
+                },
+                message: format!(
+                    "{show} is encrypted for a legacy X25519 key ({}){pq_reason}; migrate to post-quantum keys and run keyko rekey --rotate",
+                    short_public_key(key)
+                ),
+                remediation: Some("keyko rekey --rotate".into()),
+            });
+        }
+        if let Some(max_days) = config.max_age_days
+            && let Some(day) =
+                dotenv::last_modified_date(&text).and_then(crate::config::days_from_date)
+        {
+            let age = crate::config::today() - day;
+            if age > max_days as i64 {
+                findings.push(CheckFinding {
+                    severity: CheckSeverity::Warning,
+                    message: format!(
+                        "{show} was last encrypted {age} days ago (max_age_days = {max_days}); consider running keyko rekey --rotate and rotating long-lived secrets"
+                    ),
+                    remediation: Some("keyko rekey --rotate".into()),
+                });
+            }
+        }
+    }
+
+    for (label, _) in config.legacy_keys() {
+        let remediation = if label.starts_with("person ") {
+            "keyko keygen --upgrade".into()
+        } else if let Some(level) = label.strip_prefix("level ") {
+            format!("keyko rotate-level {level}")
+        } else {
+            "keyko rekey --rotate".into()
+        };
+        findings.push(CheckFinding {
+            severity: if enforce_pq {
+                CheckSeverity::Error
+            } else {
+                CheckSeverity::Warning
+            },
+            message: format!(
+                "{label} in secrets/config.toml uses a legacy X25519 key{pq_reason}; migrate to post-quantum keys"
+            ),
+            remediation: Some(remediation),
+        });
+    }
+
+    // An invite code opens its levels until it is used; an old one is likely forgotten.
+    for (name, person) in &config.people {
+        if let Some(day) = person
+            .invited
+            .as_deref()
+            .and_then(crate::config::days_from_date)
+            && crate::config::today() - day > INVITE_DAYS
+        {
+            findings.push(CheckFinding {
+                severity: CheckSeverity::Warning,
+                message: format!(
+                    "{name} was invited more than {INVITE_DAYS} days ago and has not joined; \
+                     cancel with: keyko people remove {name}"
+                ),
+                remediation: Some(format!("keyko people remove {name}")),
+            });
+        }
+    }
+
+    // Nothing else may live under secrets/: a stray file there is probably a decrypted copy.
+    for file in project.stray_files() {
+        findings.push(CheckFinding {
+            severity: CheckSeverity::Error,
+            message: format!("{} is not an encrypted .env file", project.show(&file)),
+            remediation: None,
+        });
+    }
+
+    let have = std::fs::read_to_string(project.sops_path()).unwrap_or_default();
+    match config.is_generated_sops_yaml(&have) {
+        Err(message) => findings.push(CheckFinding {
+            severity: CheckSeverity::Error,
+            message,
+            remediation: None,
+        }),
+        Ok(false) => findings.push(CheckFinding {
+            severity: CheckSeverity::Error,
+            message: "secrets/.sops.yaml does not match secrets/config.toml; run keyko rekey"
+                .into(),
+            remediation: Some("keyko rekey".into()),
+        }),
+        Ok(true) => {}
+    }
+
+    // Every environment directory must be reachable from a branch.
+    if let Ok(entries) = std::fs::read_dir(&project.dir) {
+        let mut dirs: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        dirs.sort();
+        for env in dirs {
+            if !config.branches.iter().any(|b| b.env == env) {
+                findings.push(CheckFinding {
+                    severity: CheckSeverity::Error,
+                    message: format!(
+                        "secrets/{env}/ is not in [[branches]] in secrets/config.toml"
+                    ),
+                    remediation: None,
+                });
+            }
+        }
+    }
+
+    Ok(findings)
 }
 
 #[cfg(test)]

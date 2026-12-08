@@ -8,22 +8,22 @@ use ureq::http::Uri;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
-pub fn validate_server_url(url: &str) -> crate::Result<()> {
+pub fn validate_https_url(url: &str, label: &str) -> crate::Result<()> {
     let uri: Uri = url
         .parse()
-        .map_err(|e| format!("invalid key server URL {url}: {e}"))?;
+        .map_err(|e| format!("invalid {label} URL {url}: {e}"))?;
     let Some(scheme) = uri.scheme_str() else {
-        return crate::fail(format!("invalid key server URL {url}: missing scheme"));
+        return crate::fail(format!("invalid {label} URL {url}: missing scheme"));
     };
     if scheme.eq_ignore_ascii_case("https") {
         if uri.host().is_none() {
-            return crate::fail(format!("invalid key server URL {url}: missing host"));
+            return crate::fail(format!("invalid {label} URL {url}: missing host"));
         }
         return Ok(());
     }
     if scheme.eq_ignore_ascii_case("http") {
         let Some(host) = uri.host() else {
-            return crate::fail(format!("invalid key server URL {url}: missing host"));
+            return crate::fail(format!("invalid {label} URL {url}: missing host"));
         };
         let loopback = host.eq_ignore_ascii_case("localhost")
             || host == "127.0.0.1"
@@ -33,12 +33,16 @@ pub fn validate_server_url(url: &str) -> crate::Result<()> {
             return Ok(());
         }
         return crate::fail(format!(
-            "refusing plain HTTP key server {url}: use https:// (Tailscale Serve provides HTTPS automatically), or set KEYKO_ALLOW_INSECURE_HTTP=1 for local testing"
+            "refusing plain HTTP {label} {url}: use https://, or set KEYKO_ALLOW_INSECURE_HTTP=1 for local testing"
         ));
     }
     crate::fail(format!(
-        "unsupported key server URL scheme {scheme:?} in {url}; use https://"
+        "unsupported {label} URL scheme {scheme:?} in {url}; use https://"
     ))
+}
+
+pub fn validate_server_url(url: &str) -> crate::Result<()> {
+    validate_https_url(url, "key server")
 }
 
 /// Tailscale's MagicDNS resolver, reachable from any machine on the tailnet.
@@ -53,6 +57,19 @@ pub fn agent() -> ureq::Agent {
         .user_agent(concat!("keyko/", env!("CARGO_PKG_VERSION")))
         .build();
     ureq::Agent::with_parts(config, DefaultConnector::new(), TailnetResolver)
+}
+
+/// HTTP client for `keyko audit` (public endpoints, short timeouts, explicit redirect inspection).
+#[allow(dead_code)]
+pub fn audit_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .user_agent(concat!("keyko/", env!("CARGO_PKG_VERSION")))
+        .build();
+    config.into()
 }
 
 /// The system resolver, then MagicDNS for `*.ts.net` names the system resolver cannot find.

@@ -40,6 +40,70 @@ pub struct Sops {
     empty_home: tempfile::TempDir,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct DetectedSops {
+    pub version: String,
+    pub parsed: (u32, u32, u32),
+    pub path: Option<PathBuf>,
+    pub source: &'static str,
+}
+
+/// Inspects which `sops` binary and version keyko would use without downloading or printing.
+#[allow(dead_code)]
+pub fn detect_sops(project_root: Option<&Path>) -> Option<DetectedSops> {
+    let keyko_sops = std::env::var_os("KEYKO_SOPS")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let path_env = std::env::var_os("PATH");
+    detect_sops_with(keyko_sops, path_env.as_deref(), project_root)
+}
+
+#[allow(dead_code)]
+fn detect_sops_with(
+    keyko_sops: Option<PathBuf>,
+    path_env: Option<&std::ffi::OsStr>,
+    project_root: Option<&Path>,
+) -> Option<DetectedSops> {
+    let make = |v: (u32, u32, u32), path: Option<PathBuf>, source: &'static str| DetectedSops {
+        version: format!("{}.{}.{}", v.0, v.1, v.2),
+        parsed: v,
+        path,
+        source,
+    };
+
+    if let Some(bin) = keyko_sops {
+        return sops_version(&bin).map(|v| make(v, Some(bin), "KEYKO_SOPS"));
+    }
+
+    let mut older_path: Option<(PathBuf, (u32, u32, u32))> = None;
+    if let Some(bin) = path_env.and_then(|p| which_in("sops", p))
+        && let Some(v) = sops_version(&bin)
+    {
+        if v >= MIN_SOPS_VERSION {
+            return Some(make(v, Some(bin), "PATH"));
+        }
+        older_path = Some((bin, v));
+    }
+
+    if let Some(root) = project_root {
+        let cached = root.join(".cache").join(format!("sops-{SOPS_VERSION}"));
+        if std::fs::symlink_metadata(&cached)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+            && let Some(v) = sops_version(&cached)
+        {
+            return Some(make(v, Some(cached), "cache"));
+        }
+    }
+
+    if let Some((bin, v)) = older_path {
+        return Some(make(v, Some(bin), "PATH"));
+    }
+
+    let pinned = parse_sops_version(&format!("sops {SOPS_VERSION}")).expect("pinned semver");
+    Some(make(pinned, None, "pinned"))
+}
+
 fn make_empty_home() -> Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("keyko-empty-");
@@ -187,7 +251,11 @@ pub fn path_str(path: &Path) -> Result<String> {
 
 fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+    which_in(name, &path)
+}
+
+fn which_in(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
         .map(|dir| dir.join(name))
         .find(|p| {
             use std::os::unix::fs::PermissionsExt;
@@ -375,5 +443,60 @@ mod tests {
         assert_eq!(mode, 0o700);
         drop(dir);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn detects_sops_without_downloading() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_fake_sops = |path: &Path, version: &str| {
+            let script = format!("#!/bin/sh\necho 'sops {version}'\n");
+            std::fs::write(path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // Pinned fallback when neither PATH nor cache has sops.
+        let detected = detect_sops_with(None, None, Some(dir.path())).unwrap();
+        assert_eq!(detected.source, "pinned");
+        assert_eq!(detected.version, SOPS_VERSION);
+        assert!(detected.path.is_none());
+
+        // Older sops on PATH is reported so audit can warn when no cache exists.
+        let old_dir = dir.path().join("old-bin");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let old_bin = old_dir.join("sops");
+        make_fake_sops(&old_bin, "3.11.0");
+        let detected = detect_sops_with(None, Some(old_dir.as_os_str()), Some(dir.path())).unwrap();
+        assert_eq!(detected.source, "PATH");
+        assert_eq!(detected.version, "3.11.0");
+
+        // Cached binary takes precedence over an older PATH binary.
+        let cache_dir = dir.path().join(".cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let cached_bin = cache_dir.join(format!("sops-{SOPS_VERSION}"));
+        make_fake_sops(&cached_bin, SOPS_VERSION);
+        let detected = detect_sops_with(None, Some(old_dir.as_os_str()), Some(dir.path())).unwrap();
+        assert_eq!(detected.source, "cache");
+        assert_eq!(detected.version, SOPS_VERSION);
+
+        // Modern sops on PATH wins over cache.
+        let new_dir = dir.path().join("new-bin");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        make_fake_sops(&new_dir.join("sops"), "3.14.0");
+        let detected = detect_sops_with(None, Some(new_dir.as_os_str()), Some(dir.path())).unwrap();
+        assert_eq!(detected.source, "PATH");
+        assert_eq!(detected.version, "3.14.0");
+
+        // KEYKO_SOPS overrides everything, and an unusable one returns None.
+        let override_bin = dir.path().join("custom-sops");
+        make_fake_sops(&override_bin, "3.13.9");
+        let detected =
+            detect_sops_with(Some(override_bin), Some(new_dir.as_os_str()), None).unwrap();
+        assert_eq!(detected.source, "KEYKO_SOPS");
+        assert_eq!(detected.version, "3.13.9");
+        assert!(detect_sops_with(Some(dir.path().join("missing")), None, None).is_none());
+
+        assert!(detect_sops(None).is_some());
     }
 }

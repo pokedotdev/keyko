@@ -26,6 +26,9 @@ pub struct Config {
     /// Warn in `keyko check` when a file's `sops_lastmodified` is older than this many days.
     #[serde(default)]
     pub max_age_days: Option<u32>,
+    /// Upstream advisory IDs or aliases silenced in `keyko audit`.
+    #[serde(default)]
+    pub ignore_advisories: Vec<String>,
     /// The key server, e.g. `https://keyko.example.ts.net`. Without one, people use the
     /// break-glass key file.
     #[serde(default)]
@@ -226,6 +229,13 @@ impl Config {
         }
         if self.max_age_days == Some(0) {
             return fail(at("max_age_days must be at least 1".into()));
+        }
+        for id in &self.ignore_advisories {
+            if !is_valid_advisory_id(id) {
+                return fail(at(format!(
+                    "invalid advisory ID {id:?} in ignore_advisories"
+                )));
+            }
         }
         Ok(())
     }
@@ -433,6 +443,18 @@ impl Config {
     }
 }
 
+/// Whether `id` is a safe OSV/CVE/GHSA/RUSTSEC/GO advisory identifier.
+pub fn is_valid_advisory_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && !id.contains("..")
+}
+
 /// Days since 1970-01-01 of a `YYYY-MM-DD` date.
 pub fn days_from_date(date: &str) -> Option<i64> {
     let mut parts = date.split('-');
@@ -484,26 +506,34 @@ pub struct Project {
 }
 
 impl Project {
-    /// Finds the nearest secrets/config.toml at or above `start`.
-    pub fn find(start: &Path) -> Result<Project> {
+    /// Finds the nearest secrets/config.toml at or above `start`, returning `Ok(None)` when absent.
+    pub fn try_find(start: &Path) -> Result<Option<Project>> {
         let mut at = Some(start);
         while let Some(dir) = at {
             let candidate = dir.join("secrets").join(CONFIG_FILE);
             if candidate.is_file() {
                 let text = std::fs::read_to_string(&candidate)
                     .map_err(|e| format!("cannot read {}: {e}", candidate.display()))?;
-                return Ok(Project {
+                return Ok(Some(Project {
                     root: dir.to_path_buf(),
                     dir: dir.join("secrets"),
                     config: Config::parse(&text)?,
-                });
+                }));
             }
             at = dir.parent();
         }
-        fail(format!(
-            "no secrets/{CONFIG_FILE} in {} or above it; start one with: keyko init",
-            start.display()
-        ))
+        Ok(None)
+    }
+
+    /// Finds the nearest secrets/config.toml at or above `start`.
+    pub fn find(start: &Path) -> Result<Project> {
+        match Self::try_find(start)? {
+            Some(project) => Ok(project),
+            None => fail(format!(
+                "no secrets/{CONFIG_FILE} in {} or above it; start one with: keyko init",
+                start.display()
+            )),
+        }
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -839,5 +869,45 @@ level = "production"
         let ok = Config::parse(&strict_ok).unwrap();
         assert!(ok.legacy_keys().is_empty());
         assert!(ok.validate_pq().is_ok());
+    }
+
+    #[test]
+    fn validates_ignore_advisories_and_try_find() {
+        let pq = keyko_core::generate_key().1;
+        let good = format!(
+            "project = \"a\"\nignore_advisories = [\"GHSA-jgf3-f6rg-8x3h\", \"CVE-2026-1234\", \"RUSTSEC-2024-0433\", \"GO-2025-0001_a.1\"]\n[levels]\ndev = \"{pq}\"\n[[files]]\npath = \"*\"\nlevel = \"dev\"\n"
+        );
+        assert_eq!(Config::parse(&good).unwrap().ignore_advisories.len(), 4);
+
+        for bad_id in [
+            "",
+            "-bad",
+            ".bad",
+            "GHSA-1234/../etc",
+            "GHSA/1234",
+            "GHSA 1234",
+            &"A".repeat(65),
+        ] {
+            assert!(!is_valid_advisory_id(bad_id), "{bad_id:?}");
+            let bad = format!(
+                "project = \"a\"\nignore_advisories = [\"{bad_id}\"]\n[levels]\ndev = \"{pq}\"\n[[files]]\npath = \"*\"\nlevel = \"dev\"\n"
+            );
+            let err = Config::parse(&bad).unwrap_err();
+            assert!(err.contains("ignore_advisories"), "{err}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(Project::try_find(&nested).unwrap().is_none());
+
+        let secrets = dir.path().join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::write(secrets.join(CONFIG_FILE), "not valid toml [").unwrap();
+        assert!(Project::try_find(&nested).is_err());
+
+        std::fs::write(secrets.join(CONFIG_FILE), good).unwrap();
+        let found = Project::try_find(&nested).unwrap().unwrap();
+        assert_eq!(found.root, dir.path());
     }
 }
