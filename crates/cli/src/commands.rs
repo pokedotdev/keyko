@@ -180,22 +180,24 @@ fn random_hex(bytes: usize) -> Result<String> {
 }
 
 /// A value from --random, a hidden prompt, or stdin.
-fn read_value(name: &str, random: Option<usize>) -> Result<String> {
+fn read_value(name: &str, random: Option<usize>) -> Result<zeroize::Zeroizing<String>> {
     let value = if let Some(bytes) = random {
         if bytes < 16 {
             return fail("--random needs at least 16 bytes");
         }
-        random_hex(bytes)?
+        zeroize::Zeroizing::new(random_hex(bytes)?)
     } else if std::io::stdin().is_terminal() {
-        rpassword::prompt_password(format!("Value for {name} (hidden): "))
-            .map_err(|e| format!("cannot read the value: {e}"))?
+        zeroize::Zeroizing::new(
+            rpassword::prompt_password(format!("Value for {name} (hidden): "))
+                .map_err(|e| format!("cannot read the value: {e}"))?,
+        )
     } else {
-        let mut value = String::new();
+        let mut value = zeroize::Zeroizing::new(String::new());
         std::io::stdin()
             .read_to_string(&mut value)
             .map_err(|e| format!("cannot read stdin: {e}"))?;
         let trimmed = value.strip_suffix('\n').unwrap_or(&value);
-        trimmed.strip_suffix('\r').unwrap_or(trimmed).to_string()
+        zeroize::Zeroizing::new(trimmed.strip_suffix('\r').unwrap_or(trimmed).to_string())
     };
     if value.is_empty() {
         return fail("empty value; use unset to remove a key");
@@ -355,11 +357,13 @@ fn keygen_upgrade(cwd: &Path) -> Result<()> {
                     path.display()
                 ));
             }
-            let joined = privs
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let joined = zeroize::Zeroizing::new(
+                privs
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
             pre_unlocked = Some(KeyEnv::Keys(joined));
         } else {
             let Some(file) = KeyFile::read(&path) else {
@@ -618,7 +622,13 @@ fn accept_invite(project: Project, code: &str, no_push: bool) -> Result<()> {
     }
     let ctx = Ctx { project };
     let added = ctx
-        .add_person(&name, Some(&mine), &[], None, Some(KeyEnv::Keys(private)))?
+        .add_person(
+            &name,
+            Some(&mine),
+            &[],
+            None,
+            Some(KeyEnv::Keys(zeroize::Zeroizing::new(private))),
+        )?
         .ok_or_else(|| "nothing changed".to_string())?;
     let shared = match &git {
         Some(git) => git.commit(&format!("secrets: {name} joins"), !no_push),
@@ -766,7 +776,7 @@ impl Ctx {
     }
 
     /// Decrypts a file in memory, or says why it would not open and what to run.
-    fn decrypt(&self, keys: &Keys, file: &Path) -> Result<String> {
+    fn decrypt(&self, keys: &Keys, file: &Path) -> Result<zeroize::Zeroizing<String>> {
         let key = self.key_for(keys, file)?;
         self.sops()?
             .decrypt(&key, file)
@@ -861,7 +871,8 @@ impl Ctx {
         let sops = self.sops()?;
         if file.is_file() {
             let key = self.key_for(keys, file)?;
-            let json = serde_json::to_string(value).expect("a string encodes");
+            let json =
+                zeroize::Zeroizing::new(serde_json::to_string(value).expect("a string encodes"));
             sops.output(
                 &key,
                 &[
@@ -1038,7 +1049,7 @@ impl Ctx {
         let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         let (key, mut url) = (env("DOKPLOY_API_KEY"), env("DOKPLOY_URL"));
         let key = match key {
-            Some(key) => key,
+            Some(key) => zeroize::Zeroizing::new(key),
             None => {
                 let credentials = settings
                     .as_ref()
@@ -1055,7 +1066,7 @@ impl Ctx {
                     url = dotenv::get_var(&plain, "DOKPLOY_URL").map(str::to_string);
                 }
                 match dotenv::get_var(&plain, "DOKPLOY_API_KEY") {
-                    Some(key) => key.to_string(),
+                    Some(key) => zeroize::Zeroizing::new(key.to_string()),
                     None => return fail(format!("secrets/{credentials} has no DOKPLOY_API_KEY")),
                 }
             }
@@ -1404,7 +1415,11 @@ impl Ctx {
         let key = keys.for_rewrite(&self.levels_of([&file])?)?;
         let sops = self.sops()?;
         // Plaintext only moves through memory, never to disk.
-        let plain = sops.output(&key, &["decrypt", "--ignore-mac", &path_str(&file)?], None)?;
+        let plain = zeroize::Zeroizing::new(sops.output(
+            &key,
+            &["decrypt", "--ignore-mac", &path_str(&file)?],
+            None,
+        )?);
         let out = sops.encrypt(&key, &file, &plain)?;
         write(&file, &one_newline(&String::from_utf8_lossy(&out)))?;
         info(&format!("re-signed {}", self.project.show(&file)));

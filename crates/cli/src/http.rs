@@ -8,6 +8,39 @@ use ureq::http::Uri;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
+pub fn validate_server_url(url: &str) -> crate::Result<()> {
+    let uri: Uri = url
+        .parse()
+        .map_err(|e| format!("invalid key server URL {url}: {e}"))?;
+    let Some(scheme) = uri.scheme_str() else {
+        return crate::fail(format!("invalid key server URL {url}: missing scheme"));
+    };
+    if scheme.eq_ignore_ascii_case("https") {
+        if uri.host().is_none() {
+            return crate::fail(format!("invalid key server URL {url}: missing host"));
+        }
+        return Ok(());
+    }
+    if scheme.eq_ignore_ascii_case("http") {
+        let Some(host) = uri.host() else {
+            return crate::fail(format!("invalid key server URL {url}: missing host"));
+        };
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host == "127.0.0.1"
+            || host == "::1"
+            || host == "[::1]";
+        if loopback || std::env::var("KEYKO_ALLOW_INSECURE_HTTP").as_deref() == Ok("1") {
+            return Ok(());
+        }
+        return crate::fail(format!(
+            "refusing plain HTTP key server {url}: use https:// (Tailscale Serve provides HTTPS automatically), or set KEYKO_ALLOW_INSECURE_HTTP=1 for local testing"
+        ));
+    }
+    crate::fail(format!(
+        "unsupported key server URL scheme {scheme:?} in {url}; use https://"
+    ))
+}
+
 /// Tailscale's MagicDNS resolver, reachable from any machine on the tailnet.
 const MAGIC_DNS: &str = "100.100.100.100:53";
 
@@ -93,4 +126,26 @@ pub fn error_text(body: &str) -> String {
         .ok()
         .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
         .unwrap_or_else(|| body.trim().chars().take(200).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_server_urls() {
+        assert!(validate_server_url("https://keyko.example.ts.net").is_ok());
+        assert!(validate_server_url("http://127.0.0.1:8787").is_ok());
+        assert!(validate_server_url("http://localhost:8787").is_ok());
+        assert!(validate_server_url("http://[::1]:8787").is_ok());
+
+        for bad in [
+            "http://keyko.example.ts.net",
+            "http://example.com:8787",
+            "ftp://keyko.example.ts.net",
+            "keyko.example.ts.net",
+        ] {
+            assert!(validate_server_url(bad).is_err(), "{bad}");
+        }
+    }
 }

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::keys::KeyEnv;
 use crate::{Result, fail};
@@ -92,7 +93,7 @@ impl Sops {
             KeyEnv::Inherit => {}
             KeyEnv::Keys(keys) => {
                 isolate(&mut cmd);
-                cmd.env("SOPS_AGE_KEY", keys)
+                cmd.env("SOPS_AGE_KEY", keys.as_str())
                     .env_remove("SOPS_AGE_KEY_FILE");
             }
             KeyEnv::None => {
@@ -146,13 +147,20 @@ impl Sops {
     }
 
     /// Decrypts a file to dotenv text, in memory.
-    pub fn decrypt(&self, key: &KeyEnv, file: &Path) -> Result<String> {
-        let out = self.output(
+    pub fn decrypt(&self, key: &KeyEnv, file: &Path) -> Result<Zeroizing<String>> {
+        let mut out = Zeroizing::new(self.output(
             key,
             &["decrypt", "--output-type", "dotenv", &path_str(file)?],
             None,
-        )?;
-        String::from_utf8(out).map_err(|_| "sops returned text that is not UTF-8".to_string())
+        )?);
+        match String::from_utf8(std::mem::take(&mut *out)) {
+            Ok(s) => Ok(Zeroizing::new(s)),
+            Err(e) => {
+                let mut bad = e.into_bytes();
+                bad.zeroize();
+                Err("sops returned text that is not UTF-8".to_string())
+            }
+        }
     }
 
     /// Encrypts dotenv text for the creation rule of `file`, returning the encrypted text.

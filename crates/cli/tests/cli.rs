@@ -632,6 +632,7 @@ fn asks_magic_dns_for_tailnet_names_the_system_cannot_resolve() {
     let env = [
         ("KEYKO_SERVER", server.as_str()),
         ("KEYKO_MAGIC_DNS", dns.as_str()),
+        ("KEYKO_ALLOW_INSECURE_HTTP", "1"),
     ];
     let r = repo.run_env(&["whoami"], "", &env);
     assert!(r.ok(), "{}", r.stderr);
@@ -655,6 +656,7 @@ fn asks_magic_dns_for_tailnet_names_the_system_cannot_resolve() {
     let env = [
         ("KEYKO_SERVER", server.as_str()),
         ("KEYKO_MAGIC_DNS", closed.as_str()),
+        ("KEYKO_ALLOW_INSECURE_HTTP", "1"),
     ];
     let r = repo.run_env(&["whoami"], "", &env);
     assert!(!r.ok());
@@ -2429,4 +2431,20 @@ fn locks_and_unlocks_personal_key_with_passphrase() {
     let opened: Run = cmd.output().unwrap().into();
     assert!(opened.ok(), "{}", opened.stderr);
     assert_eq!(opened.stdout, "topsecret");
+}
+
+#[test]
+fn refuses_plain_http_key_server_outside_loopback() {
+    let repo = Repo::new();
+    let r = repo.run_env(
+        &["whoami"],
+        "",
+        &[("KEYKO_SERVER", "http://keyko.example.ts.net")],
+    );
+    assert!(!r.ok());
+    assert!(
+        r.stderr.contains("refusing plain HTTP key server"),
+        "{}",
+        r.stderr
+    );
 }

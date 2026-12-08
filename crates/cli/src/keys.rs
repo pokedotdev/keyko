@@ -19,14 +19,24 @@ use crate::config::Project;
 use crate::{Result, fail, warn};
 
 /// What sops gets in its environment.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum KeyEnv {
     /// The caller set SOPS_AGE_KEY or SOPS_AGE_KEY_FILE.
     Inherit,
     /// Private keys for SOPS_AGE_KEY, one per line. Only ever in memory and sops's environment.
-    Keys(String),
+    Keys(Zeroizing<String>),
     /// No key: enough to encrypt a new file.
     None,
+}
+
+impl std::fmt::Debug for KeyEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeyEnv::Inherit => f.write_str("Inherit"),
+            KeyEnv::Keys(_) => f.write_str("Keys(\"<redacted>\")"),
+            KeyEnv::None => f.write_str("None"),
+        }
+    }
 }
 
 pub struct Keys<'a> {
@@ -34,7 +44,7 @@ pub struct Keys<'a> {
     /// Claude Code (`CLAUDECODE=1`): only the agent level, never the break-glass key.
     pub agent: bool,
     /// Level keys fetched so far: each invocation asks the server at most once per level.
-    fetched: RefCell<BTreeMap<String, String>>,
+    fetched: RefCell<BTreeMap<String, Zeroizing<String>>>,
     /// Passphrase-unlocked key files cached for this invocation so prompts happen at most once.
     unlocked: RefCell<BTreeMap<PathBuf, Vec<Zeroizing<String>>>>,
 }
@@ -335,14 +345,15 @@ impl<'a> Keys<'a> {
         }
     }
 
-    fn unlock_file(&self, file: &KeyFile) -> Result<Vec<String>> {
+    fn unlock_file(&self, file: &KeyFile) -> Result<Vec<Zeroizing<String>>> {
         if let Some(cached) = self.unlocked.borrow().get(&file.path) {
-            return Ok(cached.iter().map(|s| s.to_string()).collect());
+            return Ok(cached.clone());
         }
         let keys = file.private_keys()?;
-        let out = keys.iter().map(|s| s.to_string()).collect();
-        self.unlocked.borrow_mut().insert(file.path.clone(), keys);
-        Ok(out)
+        self.unlocked
+            .borrow_mut()
+            .insert(file.path.clone(), keys.clone());
+        Ok(keys)
     }
 
     /// The key server's URL: KEYKO_SERVER (empty or `off` disables it), else the config's.
@@ -448,7 +459,7 @@ impl<'a> Keys<'a> {
             .and_then(|(name, _)| config.people.get(name).map(|p| (name, p)));
         let covers_requested =
             person.is_some_and(|(_, p)| levels.iter().any(|l| p.levels.contains(l)));
-        let mut ids: Vec<String> = Vec::new();
+        let mut ids: Vec<Zeroizing<String>> = Vec::new();
         if covers_requested {
             for f in &mine.files {
                 ids.extend(self.unlock_file(f)?);
@@ -474,17 +485,20 @@ impl<'a> Keys<'a> {
         }
         if !shared.is_empty() {
             match self.server() {
-                Some(server) => match self.fetch(&server, &shared) {
-                    Ok(keys) => ids.push(keys),
-                    Err(e) if has_break_glass => {
-                        warn(&format!(
-                            "{e}; using the break-glass key {}",
-                            break_glass.display()
-                        ));
-                        use_break_glass = true;
+                Some(server) => {
+                    crate::http::validate_server_url(&server)?;
+                    match self.fetch(&server, &shared) {
+                        Ok(keys) => ids.push(keys),
+                        Err(e) if has_break_glass => {
+                            warn(&format!(
+                                "{e}; using the break-glass key {}",
+                                break_glass.display()
+                            ));
+                            use_break_glass = true;
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
-                },
+                }
                 None if has_break_glass => use_break_glass = true,
                 None if !config.holders(shared.first().unwrap()).is_empty() => {
                     return fail(self.no_access(&mine, shared.first().unwrap()));
@@ -522,7 +536,13 @@ impl<'a> Keys<'a> {
                 None => warn(&format!("cannot read a key from {}", break_glass.display())),
             }
         }
-        Ok(KeyEnv::Keys(ids.join("\n")))
+        let joined = Zeroizing::new(
+            ids.iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        Ok(KeyEnv::Keys(joined))
     }
 
     /// Why you cannot open a level through `[people]`, and the command that fixes it.
@@ -553,7 +573,8 @@ impl<'a> Keys<'a> {
     }
 
     /// The level keys, joined for SOPS_AGE_KEY. Asks the server only for levels not fetched yet.
-    fn fetch(&self, server: &str, levels: &BTreeSet<String>) -> Result<String> {
+    fn fetch(&self, server: &str, levels: &BTreeSet<String>) -> Result<Zeroizing<String>> {
+        crate::http::validate_server_url(server)?;
         let missing: Vec<&str> = {
             let fetched = self.fetched.borrow();
             levels
@@ -586,15 +607,16 @@ impl<'a> Keys<'a> {
                 }
                 self.fetched
                     .borrow_mut()
-                    .insert(level.to_string(), keys.clone());
+                    .insert(level.to_string(), Zeroizing::new(keys.clone()));
             }
         }
         let fetched = self.fetched.borrow();
-        Ok(levels
+        let joined = levels
             .iter()
             .flat_map(|l| fetched[l].split(','))
             .collect::<Vec<_>>()
-            .join("\n"))
+            .join("\n");
+        Ok(Zeroizing::new(joined))
     }
 
     /// Who the key server sees and which levels it would give.
@@ -602,6 +624,7 @@ impl<'a> Keys<'a> {
         let Some(server) = self.server() else {
             return fail("this project has no key server (server in secrets/config.toml)");
         };
+        crate::http::validate_server_url(&server)?;
         let url = format!("{server}/v1/access/{}", self.project.config.project);
         get_json(&server, &url)
     }

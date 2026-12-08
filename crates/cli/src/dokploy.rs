@@ -2,18 +2,19 @@
 //! environment, save it, deploy it. The API key travels in a header, never in a process list.
 
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 use crate::config::AppKind;
 use crate::{Result, fail};
 
 pub struct Dokploy {
     url: String,
-    key: String,
+    key: Zeroizing<String>,
     agent: ureq::Agent,
 }
 
 impl Dokploy {
-    pub fn new(url: &str, key: String) -> Dokploy {
+    pub fn new(url: &str, key: Zeroizing<String>) -> Dokploy {
         Dokploy {
             url: url.trim_end_matches('/').to_string(),
             key,
@@ -27,7 +28,7 @@ impl Dokploy {
             .agent
             .get(&url)
             .query(query.0, query.1)
-            .header("x-api-key", &self.key)
+            .header("x-api-key", self.key.as_str())
             .header("accept", "application/json")
             .call()
             .map_err(|e| format!("cannot reach Dokploy at {}: {e}", self.url))?;
@@ -50,7 +51,7 @@ impl Dokploy {
         let mut response = self
             .agent
             .post(&url)
-            .header("x-api-key", &self.key)
+            .header("x-api-key", self.key.as_str())
             .header("content-type", "application/json")
             .send(body.to_string())
             .map_err(|e| format!("cannot reach Dokploy at {}: {e}", self.url))?;

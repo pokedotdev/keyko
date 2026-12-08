@@ -20,6 +20,7 @@ use keyko_core::{
     parse_key_env_var, public_key_of, short_public_key, valid_name,
 };
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 const LOGIN_HEADER: &str = "tailscale-user-login";
 const CAPS_HEADER: &str = "tailscale-app-capabilities";
@@ -27,7 +28,7 @@ const CAPS_HEADER: &str = "tailscale-app-capabilities";
 /// What the server knows: keys per project and level, and how to read grants.
 pub struct Server {
     /// project -> level -> private keys, newest first, comma-joined as clients receive them.
-    keys: BTreeMap<String, BTreeMap<String, String>>,
+    keys: BTreeMap<String, BTreeMap<String, Zeroizing<String>>>,
     /// The default one also reads grants of the capability from before the rename.
     capabilities: Vec<String>,
     /// Fallback grants by login, for tailnets that cannot forward app capabilities.
@@ -57,7 +58,7 @@ impl Server {
         capability: String,
         users: BTreeMap<String, Grants>,
     ) -> Result<Server, String> {
-        let mut keys: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let mut keys: BTreeMap<String, BTreeMap<String, Zeroizing<String>>> = BTreeMap::new();
         for (var, value) in vars {
             let Some((project, level)) = parse_key_env_var(&var) else {
                 if var.starts_with("KEYKO_KEY_") {
@@ -86,7 +87,7 @@ impl Server {
             log(&format!("loaded {project}/{level}: {}", publics.join(", ")));
             keys.entry(project)
                 .or_default()
-                .insert(level, list.join(","));
+                .insert(level, Zeroizing::new(list.join(",")));
         }
         let mut capabilities = vec![capability];
         if capabilities[0] == DEFAULT_CAPABILITY {
@@ -264,7 +265,7 @@ async fn keys(
     let keys = server.keys[&project]
         .iter()
         .filter(|(l, _)| given.contains(*l))
-        .map(|(l, k)| (l.clone(), k.clone()))
+        .map(|(l, k)| (l.clone(), k.as_str().to_string()))
         .collect();
     Json(KeysResponse {
         project,
