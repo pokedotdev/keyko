@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "keyko"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "age",
  "clap",
@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "keyko-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "age",
  "secrecy",
@@ -1080,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "keyko-server"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "age",
  "axum",
