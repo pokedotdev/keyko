@@ -5,14 +5,16 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use keyko_core::{
     AccessResponse, KeysResponse, decrypt_passphrase, is_encrypted_key_file, is_pq_public_key,
     is_public_key, public_key_of,
 };
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::Project;
@@ -45,10 +47,16 @@ pub struct Keys<'a> {
     pub agent: bool,
     /// Level keys fetched so far: each invocation asks the server at most once per level.
     fetched: RefCell<BTreeMap<String, Zeroizing<String>>>,
-    /// Passphrase-unlocked key files cached for this invocation so prompts happen at most once.
-    unlocked: RefCell<BTreeMap<PathBuf, Vec<Zeroizing<String>>>>,
+    /// Passphrase-unlocked or command-fetched keys cached for this invocation so prompts happen at most once.
+    unlocked: RefCell<BTreeMap<UnlockKey, Vec<Zeroizing<String>>>>,
     /// Cached result of resolving the caller's own keys for this invocation.
     mine_cache: RefCell<Option<Result<Mine>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum UnlockKey {
+    File(PathBuf),
+    Command(String),
 }
 
 /// Environment variables set by coding agents (generic standards and known tools).
@@ -80,6 +88,328 @@ fn env_set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty())
 }
 
+/// Base user config directory: `$XDG_CONFIG_HOME`, else `$HOME/.config`, else `.config`.
+fn xdg_config_home() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from(".config"))
+}
+
+/// Directory for keyko's user-local configuration and personal key (`~/.config/keyko`).
+pub fn user_config_dir() -> PathBuf {
+    xdg_config_home().join("keyko")
+}
+
+/// User-local configuration file (`~/.config/keyko/config.toml`), never tracked in git.
+pub fn user_config_file() -> PathBuf {
+    user_config_dir().join("config.toml")
+}
+
+/// Auto-cached public keys derived from `key_cmd` (`~/.config/keyko/key_cmd.pub`).
+pub fn key_cmd_pub_cache_file() -> PathBuf {
+    user_config_dir().join("key_cmd.pub")
+}
+
+/// Expands a leading `~` or `~/` using `$HOME`.
+fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~" {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+/// External command that outputs age private key(s) on stdout.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum KeyCmd {
+    Shell(String),
+    Argv(Vec<String>),
+}
+
+impl KeyCmd {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            KeyCmd::Shell(s) if s.trim().is_empty() => fail("key_cmd cannot be empty"),
+            KeyCmd::Argv(args) if args.is_empty() || args[0].trim().is_empty() => {
+                fail("key_cmd cannot be empty")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn canonical_hash(&self) -> String {
+        let mut hasher = Sha256::new();
+        match self {
+            KeyCmd::Shell(s) => {
+                hasher.update(b"shell\0");
+                hasher.update(s.as_bytes());
+            }
+            KeyCmd::Argv(args) => {
+                hasher.update(b"argv\0");
+                for arg in args {
+                    hasher.update(arg.as_bytes());
+                    hasher.update(b"\0");
+                }
+            }
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    fn execute(&self) -> Result<(Vec<Zeroizing<String>>, Vec<String>)> {
+        self.validate()?;
+        let mut cmd = match self {
+            KeyCmd::Argv(args) => {
+                let mut c = Command::new(&args[0]);
+                c.args(&args[1..]);
+                c
+            }
+            KeyCmd::Shell(script) => {
+                let mut c = Command::new("sh");
+                c.args(["-c", script]);
+                c
+            }
+        };
+        cmd.env_remove("KEYKO_PASSPHRASE")
+            .env_remove("TIERKEY_PASSPHRASE")
+            .stdin(if is_agent() {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let output = cmd
+            .output()
+            .map_err(|e| format!("cannot run key_cmd: {e}"))?;
+        let mut stdout_bytes = Zeroizing::new(output.stdout);
+        if !output.status.success() {
+            return fail(format!("key_cmd failed ({})", output.status));
+        }
+        let text = match String::from_utf8(std::mem::take(&mut *stdout_bytes)) {
+            Ok(s) => Zeroizing::new(s),
+            Err(e) => {
+                let mut bad = e.into_bytes();
+                bad.zeroize();
+                return fail("key_cmd returned non-UTF-8 output");
+            }
+        };
+        let (private, public) = parse_key_pairs(&text);
+        if private.is_empty() {
+            return fail("key_cmd produced no valid age secret key");
+        }
+        let _ = write_key_cmd_pub_cache(self, &public);
+        Ok((private, public))
+    }
+}
+
+/// User-local configuration loaded from `~/.config/keyko/config.toml`.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UserConfig {
+    /// Command that outputs the user's age private key(s) on stdout.
+    #[serde(default)]
+    pub key_cmd: Option<KeyCmd>,
+    /// Dedicated age key file used when running inside a coding agent (e.g. a dev-only key).
+    #[serde(default)]
+    pub agent_key_file: Option<String>,
+    /// Allow coding agents to invoke `key_cmd` (default: false).
+    #[serde(default)]
+    pub allow_agent_key_cmd: bool,
+}
+
+impl UserConfig {
+    pub fn load() -> Result<UserConfig> {
+        Self::load_from(&user_config_file())
+    }
+
+    pub fn load_from(path: &Path) -> Result<UserConfig> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(UserConfig::default()),
+            Err(e) => return fail(format!("cannot inspect {}: {e}", path.display())),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return fail(format!(
+                "{} must be a regular file (not a symlink)",
+                path.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o022 != 0 {
+                return fail(format!(
+                    "{} has unsafe permissions {:04o} (writable by group or others); run: chmod 600 {}",
+                    path.display(),
+                    mode,
+                    shell_quote(&path.display().to_string())
+                ));
+            }
+        }
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let cfg: UserConfig =
+            toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(cmd) = &cfg.key_cmd {
+            cmd.validate()?;
+        }
+        if let Some(agent_file) = &cfg.agent_key_file
+            && agent_file.trim().is_empty()
+        {
+            return fail(format!(
+                "{}: agent_key_file cannot be empty",
+                path.display()
+            ));
+        }
+        Ok(cfg)
+    }
+
+    pub fn agent_key_path(&self) -> Option<PathBuf> {
+        self.agent_key_file
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(expand_tilde)
+    }
+}
+
+/// Reads cached public keys for `cmd` from `~/.config/keyko/key_cmd.pub`, only if the stored
+/// SHA-256 matches `cmd.canonical_hash()`.
+pub fn read_key_cmd_pub_cache(cmd: &KeyCmd) -> Option<Vec<String>> {
+    read_key_cmd_pub_cache_from(&key_cmd_pub_cache_file(), cmd)
+}
+
+fn read_key_cmd_pub_cache_from(path: &Path, cmd: &KeyCmd) -> Option<Vec<String>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let want_hash = cmd.canonical_hash();
+    let mut hash_matches = false;
+    let mut public = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(hash) = line.strip_prefix("# sha256:") {
+            if hash.trim() == want_hash {
+                hash_matches = true;
+            }
+        } else if !line.is_empty() && !line.starts_with('#') && is_public_key(line) {
+            public.push(line.to_string());
+        }
+    }
+    (hash_matches && !public.is_empty()).then_some(public)
+}
+
+fn write_key_cmd_pub_cache(cmd: &KeyCmd, public: &[String]) -> Result<()> {
+    write_key_cmd_pub_cache_to(&key_cmd_pub_cache_file(), cmd, public)
+}
+
+fn write_key_cmd_pub_cache_to(path: &Path, cmd: &KeyCmd, public: &[String]) -> Result<()> {
+    if public.is_empty() {
+        return Ok(());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return fail(format!(
+            "{} is a symlink; refusing to overwrite",
+            path.display()
+        ));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let content = format!(
+        "# keyko key_cmd public key cache (auto-generated)\n# sha256: {}\n{}\n",
+        cmd.canonical_hash(),
+        public.join("\n")
+    );
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".keyko-pub-cache-")
+        .tempfile_in(parent)
+        .map_err(|e| format!("cannot create temporary file in {}: {e}", parent.display()))?;
+    tmp.write_all(content.as_bytes())
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|e| format!("cannot write {}: {e}", tmp.path().display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("cannot set permissions on {}: {e}", tmp.path().display()))?;
+    }
+    tmp.persist(path)
+        .map_err(|e| format!("cannot write {}: {}", path.display(), e.error))?;
+    Ok(())
+}
+
+/// Active source of the caller's personal age key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersonalKeySource {
+    /// Dedicated key file used when running inside a coding agent.
+    AgentFile(PathBuf),
+    /// Key file (`KEYKO_KEY_FILE` or default `~/.config/keyko/key.txt`).
+    File(PathBuf),
+    /// External command (`KEYKO_KEY_CMD` or `key_cmd` in `~/.config/keyko/config.toml`).
+    Command { cmd: KeyCmd, allow_agent: bool },
+}
+
+/// Resolves where the caller's personal key comes from:
+/// 1. `KEYKO_AGENT_KEY_FILE` (only when `agent` is true)
+/// 2. `KEYKO_KEY_FILE` (explicit per-invocation override)
+/// 3. `KEYKO_KEY_CMD` (explicit per-invocation override)
+/// 4. `agent_key_file` in `~/.config/keyko/config.toml` (only when `agent` is true)
+/// 5. `key_cmd` in `~/.config/keyko/config.toml`
+/// 6. Default `~/.config/keyko/key.txt` (with legacy `tierkey/key.txt` fallback)
+pub fn resolve_personal_key_source(agent: bool) -> Result<PersonalKeySource> {
+    if agent && let Some(file) = std::env::var_os("KEYKO_AGENT_KEY_FILE").filter(|v| !v.is_empty())
+    {
+        return Ok(PersonalKeySource::AgentFile(PathBuf::from(file)));
+    }
+    if let Some(file) = std::env::var_os("KEYKO_KEY_FILE").filter(|v| !v.is_empty()) {
+        return Ok(PersonalKeySource::File(PathBuf::from(file)));
+    }
+    let user_cfg = UserConfig::load()?;
+    if let Some(cmd_str) = std::env::var_os("KEYKO_KEY_CMD")
+        .and_then(|v| v.into_string().ok())
+        .filter(|v| !v.trim().is_empty())
+    {
+        let cmd = KeyCmd::Shell(cmd_str);
+        cmd.validate()?;
+        return Ok(PersonalKeySource::Command {
+            cmd,
+            allow_agent: user_cfg.allow_agent_key_cmd,
+        });
+    }
+    if agent && let Some(path) = user_cfg.agent_key_path() {
+        return Ok(PersonalKeySource::AgentFile(path));
+    }
+    if let Some(cmd) = user_cfg.key_cmd {
+        return Ok(PersonalKeySource::Command {
+            cmd,
+            allow_agent: user_cfg.allow_agent_key_cmd,
+        });
+    }
+    Ok(PersonalKeySource::File(personal_key_file()))
+}
+
 /// Your own key: KEYKO_KEY_FILE, else `keyko/key.txt` in the user's config directory
 /// (`$XDG_CONFIG_HOME`, else `~/.config`). One key per person, for every project. A key made
 /// before the rename, at `tierkey/key.txt`, is used while there is none at the new path.
@@ -87,11 +417,7 @@ pub fn personal_key_file() -> PathBuf {
     if let Some(file) = std::env::var_os("KEYKO_KEY_FILE").filter(|v| !v.is_empty()) {
         return PathBuf::from(file);
     }
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from(".config"));
+    let config = xdg_config_home();
     let file = config.join("keyko").join("key.txt");
     let old = config.join("tierkey").join("key.txt");
     if !file.exists() && old.exists() {
@@ -169,10 +495,16 @@ pub fn parse_key_pairs(text: &str) -> (Vec<Zeroizing<String>>, Vec<String>) {
     (private, public)
 }
 
-/// The age identities in a key file.
+#[derive(Clone)]
+enum KeySource {
+    File(PathBuf),
+    Command { cmd: KeyCmd, allow_agent: bool },
+}
+
+/// The age identities from a key file or `key_cmd`.
 #[derive(Clone)]
 pub struct KeyFile {
-    pub path: PathBuf,
+    source: KeySource,
     /// `AGE-SECRET-KEY-PQ-1...` or legacy `AGE-SECRET-KEY-1...` lines; None until unlocked.
     private: Option<Vec<Zeroizing<String>>>,
     /// Their public keys, in the same order.
@@ -229,7 +561,7 @@ impl KeyFile {
                 .unwrap_or_default();
             if !public.is_empty() {
                 return Ok(Some(KeyFile {
-                    path: path.to_path_buf(),
+                    source: KeySource::File(path.to_path_buf()),
                     private: None,
                     public,
                 }));
@@ -245,39 +577,97 @@ impl KeyFile {
             let plain = decrypt_passphrase(&text, &pass)?;
             let (private, public) = parse_key_pairs(&plain);
             return Ok((!private.is_empty()).then(|| KeyFile {
-                path: path.to_path_buf(),
+                source: KeySource::File(path.to_path_buf()),
                 private: Some(private),
                 public,
             }));
         }
         let (private, public) = parse_key_pairs(&text);
         Ok((!private.is_empty()).then(|| KeyFile {
-            path: path.to_path_buf(),
+            source: KeySource::File(path.to_path_buf()),
             private: Some(private),
             public,
         }))
+    }
+
+    /// Resolves a command-backed key: uses the auto-cached `key_cmd.pub` when available so
+    /// read-only/metadata commands never invoke `key_cmd`, otherwise runs `key_cmd` (unless blocked
+    /// in agent mode).
+    pub fn try_read_command(cmd: &KeyCmd, allow_agent: bool) -> Result<KeyFile> {
+        if let Some(public) = read_key_cmd_pub_cache(cmd) {
+            return Ok(KeyFile {
+                source: KeySource::Command {
+                    cmd: cmd.clone(),
+                    allow_agent,
+                },
+                private: None,
+                public,
+            });
+        }
+        if is_agent() && !allow_agent {
+            return fail(format!(
+                "your key is provided by key_cmd and has no cached public key yet; run `keyko whoami` once as a user, or configure agent_key_file / allow_agent_key_cmd in {} — ask the user to run it: {}",
+                user_config_file().display(),
+                this_command()
+            ));
+        }
+        let (private, public) = cmd.execute()?;
+        Ok(KeyFile {
+            source: KeySource::Command {
+                cmd: cmd.clone(),
+                allow_agent,
+            },
+            private: Some(private),
+            public,
+        })
+    }
+
+    fn unlock_key(&self) -> UnlockKey {
+        match &self.source {
+            KeySource::File(p) => UnlockKey::File(p.clone()),
+            KeySource::Command { cmd, .. } => UnlockKey::Command(cmd.canonical_hash()),
+        }
+    }
+
+    pub fn is_path(&self, path: &Path) -> bool {
+        matches!(&self.source, KeySource::File(p) if p == path)
     }
 
     pub fn private_keys(&self) -> Result<Vec<Zeroizing<String>>> {
         if let Some(keys) = &self.private {
             return Ok(keys.clone());
         }
-        if is_agent() {
-            return fail(format!(
-                "your key file {} is passphrase-protected; agents cannot unlock it — ask the user to run it: {}",
-                self.path.display(),
-                this_command()
-            ));
+        match &self.source {
+            KeySource::File(path) => {
+                if is_agent() {
+                    return fail(format!(
+                        "your key file {} is passphrase-protected; agents cannot unlock it — ask the user to run it: {}",
+                        path.display(),
+                        this_command()
+                    ));
+                }
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                let pass = read_passphrase(&format!("Passphrase for {}: ", path.display()))?;
+                let plain = decrypt_passphrase(&text, &pass)?;
+                let (private, _) = parse_key_pairs(&plain);
+                if private.is_empty() {
+                    return fail(format!("{} holds no age key", path.display()));
+                }
+                Ok(private)
+            }
+            KeySource::Command { cmd, allow_agent } => {
+                if is_agent() && !allow_agent {
+                    return fail(format!(
+                        "your key is provided by key_cmd; agents cannot invoke it by default (configure agent_key_file or allow_agent_key_cmd = true in {}) — ask the user to run it: {}",
+                        user_config_file().display(),
+                        this_command()
+                    ));
+                }
+                let (private, _) = cmd.execute()?;
+                Ok(private)
+            }
         }
-        let text = std::fs::read_to_string(&self.path)
-            .map_err(|e| format!("cannot read {}: {e}", self.path.display()))?;
-        let pass = read_passphrase(&format!("Passphrase for {}: ", self.path.display()))?;
-        let plain = decrypt_passphrase(&text, &pass)?;
-        let (private, _) = parse_key_pairs(&plain);
-        if private.is_empty() {
-            return fail(format!("{} holds no age key", self.path.display()));
-        }
-        Ok(private)
     }
 
     pub fn has_pq(&self) -> bool {
@@ -382,13 +772,12 @@ impl<'a> Keys<'a> {
     }
 
     fn unlock_file(&self, file: &KeyFile) -> Result<Vec<Zeroizing<String>>> {
-        if let Some(cached) = self.unlocked.borrow().get(&file.path) {
+        let key = file.unlock_key();
+        if let Some(cached) = self.unlocked.borrow().get(&key) {
             return Ok(cached.clone());
         }
         let keys = file.private_keys()?;
-        self.unlocked
-            .borrow_mut()
-            .insert(file.path.clone(), keys.clone());
+        self.unlocked.borrow_mut().insert(key, keys.clone());
         Ok(keys)
     }
 
@@ -458,7 +847,15 @@ impl<'a> Keys<'a> {
             person: None,
             blocked_break_glass: false,
         };
-        if let Some(file) = KeyFile::try_read(&personal_key_file())? {
+        let primary = match resolve_personal_key_source(self.agent)? {
+            PersonalKeySource::AgentFile(path) | PersonalKeySource::File(path) => {
+                KeyFile::try_read(&path)?
+            }
+            PersonalKeySource::Command { cmd, allow_agent } => {
+                Some(KeyFile::try_read_command(&cmd, allow_agent)?)
+            }
+        };
+        if let Some(file) = primary {
             if self.agent && !config.agents.allow_break_glass && is_break_glass(&file) {
                 mine.blocked_break_glass = true;
             } else {
@@ -529,7 +926,7 @@ impl<'a> Keys<'a> {
         let break_glass = self.break_glass_file();
         let allow_break_glass = !self.agent || config.agents.allow_break_glass;
         let has_break_glass = allow_break_glass
-            && mine.files.iter().all(|f| f.path != break_glass)
+            && mine.files.iter().all(|f| !f.is_path(&break_glass))
             && break_glass.metadata().is_ok_and(|m| m.len() > 0);
         let mut use_break_glass = with_break_glass && has_break_glass;
         let (shared, personal): (BTreeSet<String>, BTreeSet<String>) =
@@ -606,11 +1003,17 @@ impl<'a> Keys<'a> {
     /// Why you cannot open a level through `[people]`, and the command that fixes it.
     pub fn no_access(&self, mine: &Mine, level: &str) -> String {
         let project = &self.project.config.project;
+        let key_desc = match resolve_personal_key_source(self.agent) {
+            Ok(PersonalKeySource::AgentFile(p) | PersonalKeySource::File(p)) => {
+                p.display().to_string()
+            }
+            Ok(PersonalKeySource::Command { .. }) => "key_cmd".to_string(),
+            Err(_) => personal_key_file().display().to_string(),
+        };
         if mine.blocked_break_glass {
             return format!(
-                "your key file {} holds a break-glass key, which agents never use; give the agent \
-                 a personal key with level {level} (keyko join, with KEYKO_KEY_FILE set to a new file)",
-                personal_key_file().display()
+                "your key file {key_desc} holds a break-glass key, which agents never use; give the agent \
+                 a personal key with level {level} (keyko join, with KEYKO_KEY_FILE set to a new file)"
             );
         }
         match (&mine.person, mine.public()) {
@@ -624,8 +1027,7 @@ impl<'a> Keys<'a> {
                 suggested_name()
             ),
             (None, None) => format!(
-                "level {level} of {project} opens with personal keys, and you have none at {}; run: keyko join",
-                personal_key_file().display()
+                "level {level} of {project} opens with personal keys, and you have none at {key_desc}; run: keyko join"
             ),
         }
     }
@@ -713,4 +1115,92 @@ fn get_json<T: serde::de::DeserializeOwned>(server: &str, url: &str) -> Result<T
     }
     serde_json::from_str(&body)
         .map_err(|e| format!("the key server sent an unexpected answer: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_config_parses_argv_and_shell_key_cmd_and_rejects_unsafe_perms() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        // Missing config returns default.
+        assert_eq!(UserConfig::load_from(&path).unwrap(), UserConfig::default());
+
+        // Argv key_cmd + agent_key_file.
+        std::fs::write(
+            &path,
+            "key_cmd = [\"op\", \"read\", \"op://Private/keyko/key\"]\nagent_key_file = \"~/agent.txt\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let cfg = UserConfig::load_from(&path).unwrap();
+        assert_eq!(
+            cfg.key_cmd,
+            Some(KeyCmd::Argv(vec![
+                "op".into(),
+                "read".into(),
+                "op://Private/keyko/key".into()
+            ]))
+        );
+        assert_eq!(cfg.agent_key_file.as_deref(), Some("~/agent.txt"));
+        assert!(!cfg.allow_agent_key_cmd);
+
+        // Shell string key_cmd.
+        std::fs::write(&path, "key_cmd = \"op read 'op://Private/keyko/key'\"\n").unwrap();
+        let cfg = UserConfig::load_from(&path).unwrap();
+        assert_eq!(
+            cfg.key_cmd,
+            Some(KeyCmd::Shell("op read 'op://Private/keyko/key'".into()))
+        );
+
+        // Empty key_cmd is rejected.
+        std::fs::write(&path, "key_cmd = \"   \"\n").unwrap();
+        assert!(UserConfig::load_from(&path).unwrap_err().contains("empty"));
+
+        // Unknown fields are rejected.
+        std::fs::write(&path, "bogus = true\n").unwrap();
+        assert!(UserConfig::load_from(&path).is_err());
+
+        // Group/world-writable config.toml is rejected fail-closed.
+        std::fs::write(&path, "key_cmd = [\"op\", \"read\", \"x\"]\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(
+            UserConfig::load_from(&path)
+                .unwrap_err()
+                .contains("unsafe permissions")
+        );
+
+        // Symlink config.toml is rejected.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("link.toml");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(
+            UserConfig::load_from(&link)
+                .unwrap_err()
+                .contains("regular file")
+        );
+    }
+
+    #[test]
+    fn key_cmd_pub_cache_validates_command_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("key_cmd.pub");
+        let cmd_a = KeyCmd::Argv(vec!["op".into(), "read".into(), "a".into()]);
+        let cmd_b = KeyCmd::Argv(vec!["op".into(), "read".into(), "b".into()]);
+        let (_, pub_key) = keyko_core::generate_key();
+
+        assert!(read_key_cmd_pub_cache_from(&cache, &cmd_a).is_none());
+        write_key_cmd_pub_cache_to(&cache, &cmd_a, std::slice::from_ref(&pub_key)).unwrap();
+        assert_eq!(
+            read_key_cmd_pub_cache_from(&cache, &cmd_a),
+            Some(vec![pub_key])
+        );
+        // Changing key_cmd invalidates the cached public key.
+        assert!(read_key_cmd_pub_cache_from(&cache, &cmd_b).is_none());
+    }
 }

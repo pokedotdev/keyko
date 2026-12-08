@@ -15,8 +15,9 @@ use keyko_core::{
 use crate::config::{AgentCapability, AppKind, Config, Project};
 use crate::dokploy::Dokploy;
 use crate::keys::{
-    KeyEnv, KeyFile, Keys, parse_key_pairs, personal_key_file, pub_sidecar, read_new_passphrase,
-    read_passphrase, shell_quote, suggested_name, this_command, to_name,
+    KeyEnv, KeyFile, Keys, PersonalKeySource, parse_key_pairs, personal_key_file, pub_sidecar,
+    read_new_passphrase, read_passphrase, resolve_personal_key_source, shell_quote, suggested_name,
+    this_command, to_name,
 };
 use crate::sops::{Sops, path_str};
 use crate::{Cmd, PairCmd, PeopleCmd, Result, dotenv, fail, info};
@@ -278,9 +279,14 @@ fn person_name(name: Option<String>) -> Result<String> {
     }
 }
 
-/// Your key file, created on first use. True when it was just created.
+/// Your key file (or `key_cmd` identity), created on first use. True when a new file was created.
 fn ensure_personal_key() -> Result<(KeyFile, bool)> {
-    let path = personal_key_file();
+    let path = match resolve_personal_key_source(crate::keys::is_agent())? {
+        PersonalKeySource::Command { cmd, allow_agent } => {
+            return Ok((KeyFile::try_read_command(&cmd, allow_agent)?, false));
+        }
+        PersonalKeySource::AgentFile(path) | PersonalKeySource::File(path) => path,
+    };
     if let Some(file) = KeyFile::try_read(&path)? {
         return Ok((file, false));
     }
@@ -354,7 +360,14 @@ fn keygen_upgrade(cwd: &Path) -> Result<()> {
             "agents cannot upgrade personal keys; ask the user to run it: keyko keygen --upgrade",
         );
     }
-    let path = personal_key_file();
+    let path = match resolve_personal_key_source(false)? {
+        PersonalKeySource::Command { .. } => {
+            return fail(
+                "your personal key is managed by key_cmd; upgrade or rotate it in your secret manager (or unset KEYKO_KEY_CMD / key_cmd)",
+            );
+        }
+        PersonalKeySource::AgentFile(path) | PersonalKeySource::File(path) => path,
+    };
     let mut pre_unlocked: Option<KeyEnv> = None;
     if !path.exists() {
         ensure_personal_key()?;
@@ -477,7 +490,17 @@ fn keygen_lock(out: Option<PathBuf>) -> Result<()> {
     if crate::keys::is_agent() {
         return fail("agents cannot lock key files; ask the user to run it: keyko keygen --lock");
     }
-    let path = out.unwrap_or_else(personal_key_file);
+    let path = match out {
+        Some(p) => p,
+        None => match resolve_personal_key_source(false)? {
+            PersonalKeySource::Command { .. } => {
+                return fail(
+                    "your personal key is managed by key_cmd; pass --out FILE to lock a specific key file",
+                );
+            }
+            PersonalKeySource::AgentFile(p) | PersonalKeySource::File(p) => p,
+        },
+    };
     let text = zeroize::Zeroizing::new(read(&path)?);
     if is_encrypted_key_file(&text) {
         return fail(format!(
@@ -509,7 +532,17 @@ fn keygen_unlock(out: Option<PathBuf>) -> Result<()> {
             "agents cannot unlock key files; ask the user to run it: keyko keygen --unlock",
         );
     }
-    let path = out.unwrap_or_else(personal_key_file);
+    let path = match out {
+        Some(p) => p,
+        None => match resolve_personal_key_source(false)? {
+            PersonalKeySource::Command { .. } => {
+                return fail(
+                    "your personal key is managed by key_cmd; pass --out FILE to unlock a specific key file",
+                );
+            }
+            PersonalKeySource::AgentFile(p) | PersonalKeySource::File(p) => p,
+        },
+    };
     let text = read(&path)?;
     if !is_encrypted_key_file(&text) {
         return fail(format!("{} is not passphrase-protected", path.display()));

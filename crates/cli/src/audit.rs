@@ -12,7 +12,10 @@ use zeroize::Zeroizing;
 use crate::commands::{CheckSeverity, inspect_project};
 use crate::config::{Project, is_valid_advisory_id};
 use crate::http::{audit_agent, validate_https_url};
-use crate::keys::{Keys, parse_key_pairs, personal_key_file, pub_sidecar, shell_quote};
+use crate::keys::{
+    KeyCmd, Keys, UserConfig, parse_key_pairs, personal_key_file, pub_sidecar,
+    read_key_cmd_pub_cache, shell_quote,
+};
 use crate::sops::{DetectedSops, MIN_SOPS_VERSION, SOPS_VERSION, detect_sops};
 use crate::{Result, fail};
 
@@ -266,15 +269,85 @@ pub fn run(cwd: &Path, opts: AuditOptions) -> Result<()> {
         });
     }
     let personal_path = personal_key_file();
-    inspect_key_file(
-        &personal_path,
-        "personal key",
-        "personal_key",
-        true,
-        "keyko keygen --upgrade".into(),
-        "keyko keygen --lock".into(),
-        &mut findings,
-    );
+    let user_cfg = match UserConfig::load() {
+        Ok(cfg) => Some(cfg),
+        Err(e) => {
+            findings.push(FindingReport {
+                severity: Severity::Error,
+                category: "user_config",
+                message: e,
+                remediation: None,
+            });
+            None
+        }
+    };
+    let active_key_cmd = if std::env::var_os("KEYKO_KEY_FILE").is_some_and(|v| !v.is_empty()) {
+        None
+    } else if let Some(cmd_str) = std::env::var_os("KEYKO_KEY_CMD")
+        .and_then(|v| v.into_string().ok())
+        .filter(|v| !v.trim().is_empty())
+    {
+        Some(KeyCmd::Shell(cmd_str))
+    } else {
+        user_cfg.as_ref().and_then(|c| c.key_cmd.clone())
+    };
+    if let Some(cmd) = &active_key_cmd {
+        match read_key_cmd_pub_cache(cmd) {
+            Some(pubs) if pubs.iter().any(|k| is_pq_public_key(k)) => {
+                findings.push(FindingReport {
+                    severity: Severity::Info,
+                    category: "personal_key",
+                    message: "personal key is managed by key_cmd and post-quantum hybrid (cached)"
+                        .into(),
+                    remediation: None,
+                });
+            }
+            Some(_) => {
+                findings.push(FindingReport {
+                    severity: Severity::Warning,
+                    category: "personal_key",
+                    message: "personal key managed by key_cmd uses legacy X25519 (cached)".into(),
+                    remediation: Some(
+                        "generate a post-quantum key with keyko keygen --out ..., store it in your secret manager, and update [people]".into(),
+                    ),
+                });
+            }
+            None => {
+                findings.push(FindingReport {
+                    severity: Severity::Info,
+                    category: "personal_key",
+                    message: "personal key is managed by key_cmd (no cached public key yet; run keyko whoami to populate)".into(),
+                    remediation: None,
+                });
+            }
+        }
+    } else {
+        inspect_key_file(
+            &personal_path,
+            "personal key",
+            "personal_key",
+            true,
+            "keyko keygen --upgrade".into(),
+            "keyko keygen --lock".into(),
+            &mut findings,
+        );
+    }
+    let agent_key_path = std::env::var_os("KEYKO_AGENT_KEY_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| user_cfg.as_ref().and_then(UserConfig::agent_key_path));
+    if let Some(agent_path) = agent_key_path {
+        let quoted = shell_quote(&agent_path.display().to_string());
+        inspect_key_file(
+            &agent_path,
+            "agent key",
+            "agent_key",
+            true,
+            format!("KEYKO_KEY_FILE={quoted} keyko keygen --upgrade"),
+            format!("keyko keygen --lock --out {quoted}"),
+            &mut findings,
+        );
+    }
     match project_result {
         Ok(Some(project)) => {
             ignore_advisories.extend(project.config.ignore_advisories.iter().cloned());

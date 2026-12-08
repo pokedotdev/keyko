@@ -251,6 +251,7 @@ env = "preview"
                     "AMP_CURRENT_THREAD_ID",
                     "ANTIGRAVITY_AGENT",
                     "XDG_CACHE_HOME",
+                    "XDG_CONFIG_HOME",
                 ]
                 .contains(&k.as_str());
             if strip {
@@ -259,6 +260,7 @@ env = "preview"
         }
         cmd.env("KEYKO_SERVER", &self.server.url);
         cmd.env("XDG_CACHE_HOME", self.root.join(".xdg-cache"));
+        cmd.env("XDG_CONFIG_HOME", self.root.join(".xdg-config"));
         cmd.env(
             "KEYKO_BREAK_GLASS_KEY_FILE",
             self.root.join(".age/none.txt"),
@@ -3648,4 +3650,190 @@ fn multi_agent_detection_and_configurable_policy() {
         "{}",
         who.stdout
     );
+}
+
+#[test]
+fn key_cmd_auto_caches_public_key_and_agent_key_file_avoids_prompts() {
+    if !has_sops() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    let alice = key();
+    let agent_key = key();
+
+    // Project with personal keys: alice has dev + production, agent-bot has dev only.
+    std::fs::write(
+        repo.path("secrets/config.toml"),
+        format!(
+            "project = \"app\"\n\
+             require_pq = true\n\
+             break_glass = [\"{}\"]\n\
+             [people]\n\
+             alice = {{ key = \"{}\", levels = [\"dev\", \"production\"] }}\n\
+             agent-bot = {{ key = \"{}\", levels = [\"dev\"] }}\n\
+             [[files]]\n\
+             path = \"dev.env\"\n\
+             level = \"dev\"\n\
+             [[files]]\n\
+             path = \"production/*\"\n\
+             level = \"production\"\n\
+             [[branches]]\n\
+             branch = \"main\"\n\
+             env = \"production\"\n\
+             [[branches]]\n\
+             branch = \"*\"\n\
+             env = \"dev\"\n",
+            repo.break_glass.public, alice.public, agent_key.public
+        ),
+    )
+    .unwrap();
+    let bg_file = repo.path(".age/bg.txt");
+    std::fs::create_dir_all(bg_file.parent().unwrap()).unwrap();
+    std::fs::write(&bg_file, &repo.break_glass.private).unwrap();
+    let setup_env = [
+        ("KEYKO_SERVER", "off"),
+        ("KEYKO_BREAK_GLASS_KEY_FILE", bg_file.to_str().unwrap()),
+    ];
+    assert!(repo.run_env(&["rekey"], "", &setup_env).ok());
+    repo.set_as("dev", "D", "dev-secret", &setup_env);
+    repo.set_as("production/api", "P", "prod-secret", &setup_env);
+
+    let xdg = tempfile::tempdir().unwrap();
+    let keyko_cfg_dir = xdg.path().join("keyko");
+    std::fs::create_dir_all(&keyko_cfg_dir).unwrap();
+
+    // Fake secret-manager command that counts how many times it is invoked and prints alice's key.
+    let counter_file = xdg.path().join("cmd-count");
+    let helper_script = xdg.path().join("fetch-key.sh");
+    std::fs::write(
+        &helper_script,
+        format!(
+            "#!/bin/sh\necho x >> {}\nprintf '%s\\n' '{}'\n",
+            counter_file.display(),
+            alice.private
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let count_calls = || {
+        std::fs::read_to_string(&counter_file)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+
+    // Configure key_cmd in ~/.config/keyko/config.toml (mode 0600).
+    let user_cfg_path = keyko_cfg_dir.join("config.toml");
+    std::fs::write(
+        &user_cfg_path,
+        format!("key_cmd = [\"{}\"]\n", helper_script.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&user_cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let xdg_env = [
+        ("XDG_CONFIG_HOME", xdg.path().to_str().unwrap()),
+        ("KEYKO_KEY_FILE", ""),
+        ("KEYKO_SERVER", "off"),
+    ];
+
+    // 1. First `whoami` invokes key_cmd once and populates key_cmd.pub cache.
+    let who1 = repo.run_env(&["whoami"], "", &xdg_env);
+    assert!(who1.ok(), "{}", who1.stderr);
+    assert!(who1.stdout.contains("person: alice"), "{}", who1.stdout);
+    assert_eq!(count_calls(), 1);
+    assert!(keyko_cfg_dir.join("key_cmd.pub").is_file());
+
+    // 2. Subsequent `whoami`, `people`, and `audit --offline` hit the cache and do NOT run key_cmd.
+    let who2 = repo.run_env(&["whoami"], "", &xdg_env);
+    assert!(who2.ok(), "{}", who2.stderr);
+    assert!(who2.stdout.contains("person: alice"), "{}", who2.stdout);
+    let ppl = repo.run_env(&["people"], "", &xdg_env);
+    assert!(ppl.ok(), "{}", ppl.stderr);
+    assert!(ppl.stdout.contains("alice"), "{}", ppl.stdout);
+    let aud = repo.run_env(&["audit", "--offline", "--json"], "", &xdg_env);
+    assert!(aud.ok(), "{}{}", aud.stdout, aud.stderr);
+    assert!(aud.stdout.contains("managed by key_cmd"), "{}", aud.stdout);
+    assert_eq!(
+        count_calls(),
+        1,
+        "cached public key must prevent extra key_cmd calls"
+    );
+
+    // 3. Human decrypt runs key_cmd and opens production/api.
+    assert_eq!(
+        repo.value("production/api", "P", &xdg_env).stdout,
+        "prod-secret"
+    );
+    assert_eq!(count_calls(), 2);
+
+    // 4. keygen --upgrade refuses when key_cmd is active.
+    let upg = repo.run_env(&["keygen", "--upgrade"], "", &xdg_env);
+    assert!(!upg.ok());
+    assert!(upg.stderr.contains("managed by key_cmd"), "{}", upg.stderr);
+
+    // 5. Agent without agent_key_file can run `whoami` via cache, but is blocked from invoking key_cmd to decrypt.
+    let agent_env = [
+        ("XDG_CONFIG_HOME", xdg.path().to_str().unwrap()),
+        ("KEYKO_KEY_FILE", ""),
+        ("KEYKO_SERVER", "off"),
+        ("AI_AGENT", "1"),
+    ];
+    let agent_who = repo.run_env(&["whoami"], "", &agent_env);
+    assert!(agent_who.ok(), "{}", agent_who.stderr);
+    assert!(
+        agent_who.stdout.contains("person: alice"),
+        "{}",
+        agent_who.stdout
+    );
+    assert_eq!(count_calls(), 2);
+
+    let agent_dev_blocked = repo.value("dev", "D", &agent_env);
+    assert!(!agent_dev_blocked.ok());
+    assert!(
+        agent_dev_blocked
+            .stderr
+            .contains("agents cannot invoke it by default"),
+        "{}",
+        agent_dev_blocked.stderr
+    );
+    assert_eq!(count_calls(), 2);
+
+    // 6. Configuring `agent_key_file` lets the agent open `dev` with zero key_cmd invocations,
+    //    while remaining cryptographically unable to open `production`.
+    let agent_file = keyko_cfg_dir.join("agent-key.txt");
+    std::fs::write(&agent_file, format!("{}\n", agent_key.private)).unwrap();
+    std::fs::set_permissions(&agent_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(
+        &user_cfg_path,
+        format!(
+            "key_cmd = [\"{}\"]\nagent_key_file = \"{}\"\n",
+            helper_script.display(),
+            agent_file.display()
+        ),
+    )
+    .unwrap();
+
+    let agent_who2 = repo.run_env(&["whoami"], "", &agent_env);
+    assert!(agent_who2.ok(), "{}", agent_who2.stderr);
+    assert!(
+        agent_who2.stdout.contains("person: agent-bot"),
+        "{}",
+        agent_who2.stdout
+    );
+    assert_eq!(repo.value("dev", "D", &agent_env).stdout, "dev-secret");
+    assert_eq!(count_calls(), 2, "agent_key_file must never invoke key_cmd");
+
+    let agent_prod = repo.value("production/api", "P", &agent_env);
+    assert!(!agent_prod.ok());
+    assert_eq!(count_calls(), 2);
+
+    // 7. Human still uses key_cmd (not agent_key_file) to open production/api.
+    assert_eq!(
+        repo.value("production/api", "P", &xdg_env).stdout,
+        "prod-secret"
+    );
+    assert_eq!(count_calls(), 3);
 }
