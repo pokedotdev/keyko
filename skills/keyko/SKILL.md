@@ -5,7 +5,7 @@ description: Use keyko to work with a project's encrypted secrets (a secrets/ fo
 
 # keyko for agents
 
-Projects with `secrets/config.toml` keep their secrets in git, encrypted with SOPS + age. `keyko` opens them with the user's own age key (people listed under `[people]`), with level keys from a key server on the tailnet, or both. Under Claude Code (`CLAUDECODE=1`, set for you) keyko only opens `dev`-level files. So you can run with and change `dev`-level files, and you can prepare everything else for a person.
+Projects with `secrets/config.toml` keep their secrets in git, encrypted with SOPS + age. `keyko` opens them with the user's own age key (people listed under `[people]`), with level keys from a key server on the tailnet, or both. In agent mode (detected via `KEYKO_AGENT`, `AI_AGENT`, `CODING_AGENT`, `CLAUDECODE`, `CODEX_CI`, `GEMINI_CLI`, `OPENCODE`, `CURSOR_AGENT`, etc.), keyko only opens `dev`-level files by default unless `[agents]` in `secrets/config.toml` grants more levels or capabilities. So you can run with and change allowed files, and prepare everything else for a person.
 
 Every keyko error ends with the command that fixes it. When that command is for the user ("ask the user to run it", "ask a maintainer to run"), give it to them verbatim instead of looking for another way.
 
@@ -61,7 +61,7 @@ You cannot open or change existing files of `preview`, `production` or other lev
    keyko sync production/api --dry-run            # if the project pushes it to Dokploy
    ```
 
-`edit`, `keygen --level`, `keygen --upgrade`, `keygen --lock`, `keygen --unlock`, `keygen --passphrase`, `install-hook`, `rotate-level` and `people add`/`remove` are refused for agents. Leave `rekey`, `revoke`, `sync`, `pair` and `init` to a person as well. Passphrase-protected key files cannot be unlocked by agents; ask the user to run the command.
+`edit`, `sync`, `keygen --level`, `install-hook`, `rotate-level`, `people add`/`invite`/`remove` and accepting invites are refused for agents by default unless explicitly enabled in `[agents].allow` of `secrets/config.toml`. Personal key commands (`keygen --upgrade`, `--lock`, `--unlock`, `--passphrase`) and unlocking passphrase-protected key files are always refused for agents; ask the user to run those commands.
 
 ## Getting dev access
 

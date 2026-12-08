@@ -77,6 +77,7 @@ Optional policy keys:
 - `max_age_days = N`: makes `keyko check` warn when a file's `sops_lastmodified` date is older than `N` days, prompting you to run `keyko rekey --rotate` and rotate long-lived secrets.
 - `ignore_advisories = [...]`: silences matching upstream `sops` or `age` advisory IDs or aliases in `keyko audit` (never silences `keyko`'s own advisories).
 - `server`: must use `https://` for remote hosts (loopback `http://` is allowed, or set `KEYKO_ALLOW_INSECURE_HTTP=1` for local tests).
+- `[agents]`: relaxes default coding-agent guardrails (`levels = ["dev"]`, `allow = []`, `allow_break_glass = false`). See [Agents](agents.md#configuring-agent-permissions-agents).
 
 ## Levels
 
