@@ -73,9 +73,9 @@ New keys use hybrid post-quantum `age` (`ML-KEM-768 + X25519`, `age1pq1...`). Le
 
 Optional policy keys:
 
-- `require_pq = true`: blocks `keyko check`, `set`, and adding legacy keys while still allowing migration commands (`keygen --upgrade`, `rotate-level`, `rekey`).
+- `require_pq = true`: blocks `keyko check`, `set`, `edit`, `unset` (when files still contain legacy recipients), and adding legacy keys while still allowing migration commands (`keygen --upgrade`, `rotate-level`, `rekey`).
 - `max_age_days = N`: makes `keyko check` warn when a file's `sops_lastmodified` date is older than `N` days, prompting you to run `keyko rekey --rotate` and rotate long-lived secrets.
-- `ignore_advisories = [...]`: silences matching advisory IDs or aliases in `keyko audit` (useful for upstream `sops` or `age` advisories that do not apply to your usage).
+- `ignore_advisories = [...]`: silences matching upstream `sops` or `age` advisory IDs or aliases in `keyko audit` (never silences `keyko`'s own advisories).
 - `server`: must use `https://` for remote hosts (loopback `http://` is allowed, or set `KEYKO_ALLOW_INSECURE_HTTP=1` for local tests).
 
 ## Levels
@@ -122,7 +122,7 @@ keyko works with any hosting. If yours is [Dokploy](https://dokploy.com), keyko 
 
 ```toml
 [dokploy]
-url = "http://my-server.example.ts.net:3000"  # DOKPLOY_URL overrides it
+url = "https://dokploy.example.ts.net"        # DOKPLOY_URL overrides it; https:// required outside loopback (or KEYKO_ALLOW_INSECURE_HTTP=1)
 credentials = "ops.env"                       # holds DOKPLOY_API_KEY (the default)
 
 [dokploy.apps]                                # files to Dokploy application IDs

@@ -6,7 +6,7 @@
 #   install.sh VERSION SHA256 [DEST]      DEST defaults to .cache/keyko-VERSION
 #
 # SHA256 is the line for this platform in the release's SHA256SUMS (keyko-linux-amd64 on
-# Cloudflare Pages). While the repository is private, set KEYKO_GITHUB_TOKEN to a token that
+# Cloudflare Pages). For a private fork or mirror, set KEYKO_GITHUB_TOKEN to a token that
 # can read it.
 set -eu
 

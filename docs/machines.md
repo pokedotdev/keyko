@@ -50,7 +50,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: keyko audit
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec keyko audit
+      # Without npm, install a pinned release instead:
+      # - run: scripts/install-keyko.sh <version> <sha256> .cache/keyko && .cache/keyko audit
 ```
 
 Add `--strict` if you want upstream `sops`/`age` advisories, available updates, or `max_age_days` warnings to fail the workflow; silence inapplicable upstream IDs with `ignore_advisories` in `secrets/config.toml`.
