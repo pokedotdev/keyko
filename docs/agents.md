@@ -15,7 +15,8 @@ Without an `[agents]` block in `secrets/config.toml`, an agent only opens `dev`-
 - it uses your own key for `dev` files only;
 - it never uses the break-glass key;
 - it refuses `edit`, `sync` (Dokploy), `install-hook`, `keygen --level`, `rotate-level`, `people add`/`invite`/`remove`, and accepting invites;
-- it never unlocks passphrase-protected key files or runs personal key management (`keygen --upgrade`/`--lock`/`--unlock`/`--passphrase`).
+- it never unlocks passphrase-protected key files or runs personal key management (`keygen --upgrade`/`--lock`/`--unlock`/`--passphrase`);
+- it never touches recovery codes (`recovery setup`/`verify`/`rotate`/`remove`, or `join` with a recovery code) and never chooses where your key comes from (`join --key-cmd`), whatever `[agents]` allows: a recovery code opens every level you have in every project, so it must never pass through an agent's transcript.
 
 Anything else fails before a key is used, with the exact command for you to run, for example `ask the user to run it: keyko run production/api -- ./deploy.sh`.
 

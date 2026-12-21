@@ -405,7 +405,11 @@ impl Ctx {
 
     fn recovery_remove(&self, name: Option<String>, no_push: bool) -> Result<()> {
         refuse_agent("remove a recovery file")?;
-        let person = self.person_or(name)?;
+        // A file left by someone no longer in [people] can go too.
+        let person = match name {
+            Some(name) if self.recovery_file(&name).is_file() => name,
+            name => self.person_or(name)?,
+        };
         let path = self.recovery_file(&person);
         if !path.is_file() {
             return fail(format!("{person} has no recovery file"));
@@ -464,6 +468,24 @@ impl Ctx {
         {
             info("you have no recovery file; create one with: keyko recovery setup");
         }
+        Ok(())
+    }
+}
+
+impl Ctx {
+    /// Deletes `person`'s recovery file, if any, after their key was replaced or they left:
+    /// it holds a key that no longer opens anything here. The caller's commit takes it along.
+    pub(super) fn drop_recovery_file(&self, person: &str, why: &str) -> Result<()> {
+        let path = self.recovery_file(person);
+        if !path.is_file() {
+            return Ok(());
+        }
+        std::fs::remove_file(&path)
+            .map_err(|e| format!("cannot remove {}: {e}", self.project.show(&path)))?;
+        warn(&format!(
+            "removed {} ({why}); its code still opens the old file in git history",
+            self.project.show(&path)
+        ));
         Ok(())
     }
 }
