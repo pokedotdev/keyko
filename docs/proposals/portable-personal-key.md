@@ -1,6 +1,7 @@
 # Proposal: portable personal key
 
-Status: draft, for discussion. Nothing here is implemented.
+Status: accepted design. The groundwork shipped in 0.5.3 (`secrets/recovery/` reserved and accepted
+by `keyko check`); recovery codes themselves are not implemented yet.
 
 ## Goal
 
@@ -48,7 +49,7 @@ On any new machine:
 $ git clone git@github.com:acme/storefront.git && cd storefront
 $ keyko join
 How do you want to get your key?
-  › Recovery code                        alice has one in this project
+  › Recovery code                        set up this machine with your code
     Password manager or other command
     Invite code
     New key (a maintainer adds it)
@@ -151,10 +152,31 @@ files and are unaffected.
 
 Plan:
 
-1. **Patch release first:** `check` ignores `secrets/recovery/`, and the name is reserved. Small and
-   safe to ship right away.
+1. **Patch release (done, 0.5.3):** `check` accepts `.age` files in `secrets/recovery/`, and
+   `recovery` is reserved as an environment name and as a `[[files]]` path.
 2. **Feature release later:** recovery codes and the new `join`. `recovery setup` warns that
-   teammates on releases before the patch will see `check` errors until they upgrade.
+   teammates on releases before 0.5.3 will see `check` errors until they upgrade. Leave some time
+   between the two releases.
+
+## Naming
+
+"Recovery" stays, for the command, the code and the directory:
+
+- It is the term people know for this pattern (GitHub recovery codes, Apple and Element recovery
+  keys): a long random code you store safely and use when you have no other device.
+- It signals how to treat the code. A neutral name ("access code", "sync code") invites careless
+  handling of something equivalent to a private key.
+- `secrets/recovery/` is already reserved in 0.5.3; renaming it would need another patch release.
+
+Its weak point is that it sounds like an emergency, while it is the normal way to set up a new
+machine. The interface handles that: `keyko join` offers it as the regular path ("set up this
+machine with your code"), not as a fallback.
+
+Docs must keep it apart from `break_glass`: break-glass is the project's emergency access; a
+recovery code is your own personal key, carried to any machine.
+
+Rejected: `sync` and `roaming` (nothing is synced), `vault` (vague, collides with HashiCorp Vault),
+`escrow` (jargon), `backup` / `secrets/keys/` (accurate, but not worth redoing 0.5.3).
 
 ## Security model
 
@@ -189,16 +211,19 @@ Plan:
 - **Hardware keys (age plugins for YubiKey, Secure Enclave, TPM).** Good option later, but current
   plugins use classical keys, a regression from `age1pq1` under `require_pq`.
 
-## Implementation outline
+## Implementation plan
 
-1. Patch release: `check` ignores `secrets/recovery/`; `recovery` reserved as an environment name.
-2. Core: code generation and parsing (`KEYKO-RECOVERY-`), reusing `encrypt_passphrase` and
-   `decrypt_passphrase`.
-3. CLI: `recovery` subcommands with commit and push; the `join` menu with recovery codes and the
-   command source (presets, verification, writing `key_cmd`); agent-mode guards.
-4. Lifecycle: cleanup in `people remove` and key replacement in `people add`; `check` warning; hint
-   when no personal key is found.
-5. Docs: `people.md` ("A new machine"), `commands.md`, `configuration.md`, `agents.md`.
-6. Tests: round trip, stale file, wrong code, agent refusal, existing key and `key_cmd` refusal,
-   command source with a matching and a mismatching key, cleanup on removal, older layout without
-   `secrets/recovery/`.
+0. Done in 0.5.3 (#3): `check` accepts `secrets/recovery/*.age`; `recovery` reserved.
+1. PR: create and check codes. Code generation and parsing (`KEYKO-RECOVERY-`) reusing
+   `encrypt_passphrase` / `decrypt_passphrase`; `keyko recovery setup`, `verify`, `rotate`,
+   `remove` and status, with commit and push; agent-mode guards.
+2. PR: restore on a new machine. The `keyko join` menu with recovery codes; the missing-key error
+   points to `join`.
+3. PR: password managers. The generic "command that prints your key" source with presets,
+   verification against `[people]`, and writing `key_cmd`.
+4. PR: lifecycle and docs. Cleanup in `people remove` and on key replacement in `people add`; the
+   `check` warning for unknown people; `people.md`, `commands.md`, `configuration.md`, `agents.md`.
+
+Tests across them: round trip, stale file, wrong code, agent refusal, existing key and `key_cmd`
+refusal, command source with a matching and a mismatching key, cleanup on removal, a layout without
+`secrets/recovery/`.
