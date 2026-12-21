@@ -282,6 +282,43 @@ impl UserConfig {
     }
 }
 
+/// Sets `key_cmd` in `~/.config/keyko/config.toml` as a shell command, keeping the rest of the
+/// file. Refuses when it already has one. The file is written atomically with mode 0600.
+pub fn save_key_cmd(script: &str) -> Result<PathBuf> {
+    let path = user_config_file();
+    if UserConfig::load_from(&path)?.key_cmd.is_some() {
+        return fail(format!(
+            "{} already sets key_cmd; edit it there instead",
+            path.display()
+        ));
+    }
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return fail(format!("cannot read {}: {e}", path.display())),
+    };
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    doc["key_cmd"] = toml_edit::value(script);
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    if !dir.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).ok();
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| format!("cannot write in {}: {e}", dir.display()))?;
+    tmp.write_all(doc.to_string().as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    tmp.persist(&path)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
 /// Reads cached public keys for `cmd` from `~/.config/keyko/key_cmd.pub`, only if the stored
 /// SHA-256 matches `cmd.canonical_hash()`.
 pub fn read_key_cmd_pub_cache(cmd: &KeyCmd) -> Option<Vec<String>> {

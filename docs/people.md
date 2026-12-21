@@ -101,7 +101,9 @@ keyko join               # paste the recovery code
 
 `join` writes your key to `~/.config/keyko/key.txt` and changes nothing in the repository. `keyko recovery verify` checks a code without changing anything, and `keyko recovery rotate` replaces it; an old code still opens the old file in git history, so if one leaks, replace your key. Coding agents can never use recovery codes.
 
-Without a recovery code, copy `~/.config/keyko/key.txt` over (or configure `key_cmd` in `~/.config/keyko/config.toml` if your key lives in a password manager). Or run `keyko join` there and have a maintainer run `keyko people add bob <new key>`: that replaces the old key, gives its files new data keys, and lists the values it could open, to rotate if the old key may have leaked.
+If your key lives in a password manager, a keychain or anywhere a command can print it, choose "Password manager or other command" in `keyko join` (or run `keyko join --key-cmd '<command>'`): it runs the command once, checks the key is yours in `[people]`, and saves it as `key_cmd` in `~/.config/keyko/config.toml`. The presets (1Password, Bitwarden, pass, macOS Keychain, Secret Service) only fill in a command you can edit.
+
+Otherwise, copy `~/.config/keyko/key.txt` over. Or run `keyko join` there and have a maintainer run `keyko people add bob <new key>`: that replaces the old key, gives its files new data keys, and lists the values it could open, to rotate if the old key may have leaked.
 
 ## Mixing with level keys
 

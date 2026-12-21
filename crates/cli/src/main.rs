@@ -74,6 +74,11 @@ enum Cmd {
         /// With an invite code: commit the change to secrets/ but do not push it.
         #[arg(long)]
         no_push: bool,
+        /// Get your key from this shell command (a password manager, a keychain, anything that
+        /// prints it) instead of asking: checks the key is in [people], then saves it as key_cmd
+        /// in ~/.config/keyko/config.toml.
+        #[arg(long, value_name = "CMD", conflicts_with = "no_push")]
+        key_cmd: Option<String>,
     },
     /// The people who open files with their own key: list, add, remove.
     People {
