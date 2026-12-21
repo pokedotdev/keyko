@@ -2193,6 +2193,12 @@ impl Ctx {
         let updated = self.save_config(&text)?;
         updated.update_keys(&update_only, &key_env)?;
         updated.rotate_and_update_keys(&rotate, &key_env)?;
+        if replaced.is_some() {
+            updated.drop_recovery_file(
+                name,
+                &format!("it held {name}'s old key; set up a new one with: keyko recovery setup"),
+            )?;
+        }
         let what = match (&old, &replaced) {
             (None, _) => format!("added {name} with levels {}", new_levels.join(", ")),
             (Some(_), Some(_)) => format!("replaced {name}'s key"),
@@ -2286,6 +2292,9 @@ impl Ctx {
         };
         let updated = self.save_config(&text)?;
         updated.rotate_and_update_keys(&affected, &key_env)?;
+        if kept.is_empty() {
+            updated.drop_recovery_file(name, &format!("{name} left [people]"))?;
+        }
         info(&format!(
             "{}; re-encrypted {} files with new data keys. Commit and push secrets/",
             if kept.is_empty() {
@@ -2624,6 +2633,20 @@ pub(crate) fn inspect_project(project: &Project, strict_pq: bool) -> Result<Vec<
             ),
             remediation: Some(remediation),
         });
+    }
+
+    // A recovery file of someone not in [people]: their key opens nothing here any more.
+    for name in project.recovery_names() {
+        if !config.people.contains_key(&name) {
+            findings.push(CheckFinding {
+                severity: CheckSeverity::Warning,
+                message: format!(
+                    "secrets/{}/{name}.age belongs to nobody in [people]; remove it with: keyko recovery remove {name}",
+                    crate::config::RECOVERY_DIR
+                ),
+                remediation: Some(format!("keyko recovery remove {name}")),
+            });
+        }
     }
 
     // An invite code opens its levels until it is used; an old one is likely forgotten.

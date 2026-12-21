@@ -76,13 +76,15 @@ keyko people remove bob --levels production  # take a level away
 keyko people remove bob                      # take everything away
 ```
 
+Replacing someone's key (`people add bob <new key>`, or `keygen --upgrade`) deletes their recovery file, since it holds the old key; they set up a new one with `keyko recovery setup`. `keyko check` warns about a recovery file whose person is no longer in `[people]`.
+
 Whoever runs `people add` or `people remove` must be able to open the files involved, with their own levels, the key server or the break-glass key. If they cannot, nothing changes and the error says which level is missing. Commit and push `secrets/` afterwards; the others get access, or lose it, with `git pull`.
 
 The last person with a level that has no shared key cannot be removed, since nobody could open its files; give the level to someone else first.
 
 ## Removing someone
 
-`people remove` gives the files they could open new data keys and re-encrypts them without their key. They can still read old versions in git history, so rotate the values it lists at their source. If they also had key server access, rotate those levels too (see [the key server](key-server.md#removing-someone-and-rotating-a-level)).
+`people remove` gives the files they could open new data keys and re-encrypts them without their key, and deletes their recovery file (`secrets/recovery/<name>.age`) if they had one. They can still read old versions in git history, so rotate the values it lists at their source. If they also had key server access, rotate those levels too (see [the key server](key-server.md#removing-someone-and-rotating-a-level)).
 
 ## A new machine
 

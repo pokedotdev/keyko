@@ -1854,6 +1854,99 @@ fn join_adopts_a_command_that_prints_your_key() {
     assert!(r.stdout.contains("You are alice"), "{}", r.stdout);
 }
 
+#[test]
+fn recovery_files_follow_people_changes() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    let alice = key();
+    std::fs::write(repo.path("secrets/config.toml"), people_config(&alice)).unwrap();
+    let alice_file = key_file(&repo, "alice", &alice);
+    let mut as_alice = vec![
+        ("KEYKO_KEY_FILE", alice_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    as_alice.extend(GIT_ENV);
+    repo.set_as("dev", "A", "a", &as_alice);
+    git_out(&repo.root, &["add", "secrets"]);
+    git_out(&repo.root, &["commit", "-q", "-m", "secrets"]);
+
+    let bob = key();
+    let bob_file = key_file(&repo, "bob", &bob);
+    let mut as_bob = vec![
+        ("KEYKO_KEY_FILE", bob_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    as_bob.extend(GIT_ENV);
+    let commit = |message: &str| {
+        git_out(&repo.root, &["add", "-A", "secrets"]);
+        git_out(&repo.root, &["commit", "-q", "-m", message]);
+    };
+    let r = repo.run_env(&["people", "add", "bob", &bob.public], "", &as_alice);
+    assert!(r.ok(), "{}", r.stderr);
+    commit("add bob");
+    let file = "secrets/recovery/bob.age";
+
+    // Replacing bob's key drops his recovery file, which held the old key.
+    let r = repo.run_env(&["recovery", "setup"], "", &as_bob);
+    assert!(r.ok(), "{}", r.stderr);
+    assert!(repo.path(file).exists());
+    let bob2 = key();
+    let r = repo.run_env(&["people", "add", "bob", &bob2.public], "", &as_alice);
+    assert!(r.ok(), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("removed secrets/recovery/bob.age"),
+        "{}",
+        r.stderr
+    );
+    assert!(!repo.path(file).exists());
+    commit("replace bob's key");
+
+    // Removing bob drops it too; giving or taking a level does not.
+    let bob2_file = key_file(&repo, "bob2", &bob2);
+    let mut as_bob2 = vec![
+        ("KEYKO_KEY_FILE", bob2_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    as_bob2.extend(GIT_ENV);
+    let r = repo.run_env(&["recovery", "setup"], "", &as_bob2);
+    assert!(r.ok(), "{}", r.stderr);
+    let r = repo.run_env(
+        &["people", "add", "bob", "--levels", "production"],
+        "",
+        &as_alice,
+    );
+    assert!(r.ok(), "{}", r.stderr);
+    let r = repo.run_env(
+        &["people", "remove", "bob", "--levels", "production"],
+        "",
+        &as_alice,
+    );
+    assert!(r.ok(), "{}", r.stderr);
+    assert!(repo.path(file).exists());
+    let r = repo.run_env(&["people", "remove", "bob"], "", &as_alice);
+    assert!(r.ok(), "{}", r.stderr);
+    assert!(!repo.path(file).exists());
+    commit("remove bob");
+
+    // check warns about a file of someone not in [people]; recovery remove takes it away.
+    std::fs::create_dir_all(repo.path("secrets/recovery")).unwrap();
+    std::fs::write(repo.path("secrets/recovery/ghost.age"), "x").unwrap();
+    let r = repo.run_env(&["check"], "", &as_alice);
+    assert!(r.ok(), "{}", r.stderr);
+    assert!(
+        r.all()
+            .contains("secrets/recovery/ghost.age belongs to nobody in [people]"),
+        "{}",
+        r.all()
+    );
+    commit("ghost");
+    let r = repo.run_env(&["recovery", "remove", "ghost"], "", &as_alice);
+    assert!(r.ok(), "{}", r.stderr);
+    assert!(!repo.path("secrets/recovery/ghost.age").exists());
+}
+
 fn recovery_code(stdout: &str) -> String {
     stdout
         .split_whitespace()
