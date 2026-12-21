@@ -733,6 +733,26 @@ fn checks_encryption_recipients_and_environments() {
     );
     std::fs::remove_dir_all(repo.path("secrets/ghost")).unwrap();
 
+    // secrets/recovery/ holds recovery files: not an environment, not stray, never a target.
+    std::fs::create_dir_all(repo.path("secrets/recovery")).unwrap();
+    std::fs::write(repo.path("secrets/recovery/alice.age"), "x").unwrap();
+    let r = repo.run(&["check"]);
+    assert!(r.ok(), "{}", r.stderr);
+    std::fs::write(repo.path("secrets/recovery/notes.txt"), "x").unwrap();
+    assert!(
+        repo.run(&["check"])
+            .stderr
+            .contains("secrets/recovery/notes.txt is not an encrypted .env file")
+    );
+    let set = repo.run(&["set", "recovery/api", "A", "--random", "16"]);
+    assert!(!set.ok());
+    assert!(
+        set.stderr.contains("reserves for recovery files"),
+        "{}",
+        set.stderr
+    );
+    std::fs::remove_dir_all(repo.path("secrets/recovery")).unwrap();
+
     // A new machine key: the files and .sops.yaml are stale until rekey.
     let ci = key();
     let config = repo
