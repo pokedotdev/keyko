@@ -22,6 +22,7 @@ use crate::keys::{
 use crate::sops::{Sops, path_str};
 use crate::{Cmd, PairCmd, PeopleCmd, RecoveryCmd, Result, dotenv, fail, info};
 
+mod key_cmd;
 mod recovery;
 
 pub fn dispatch(cmd: Cmd) -> Result<()> {
@@ -29,7 +30,11 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
     let cwd = cwd.canonicalize().unwrap_or(cwd);
     let cmd = match cmd {
         Cmd::Init { name, project } => return init(&cwd, name, project),
-        Cmd::Join { name, no_push } => return join(&cwd, name, no_push),
+        Cmd::Join {
+            name,
+            no_push,
+            key_cmd,
+        } => return join(&cwd, name, no_push, key_cmd),
         Cmd::Keygen { upgrade: true, .. } => return keygen_upgrade(&cwd),
         Cmd::Keygen {
             lock: true, out, ..
@@ -581,7 +586,7 @@ fn default_level(config: &Config) -> String {
 /// `keyko join`: with a recovery code, your key back from secrets/recovery/; with an invite
 /// code, your key in the place the invite holds for you; else your key, and the command that
 /// adds you.
-fn join(cwd: &Path, name: Option<String>, no_push: bool) -> Result<()> {
+fn join(cwd: &Path, name: Option<String>, no_push: bool, cmd: Option<String>) -> Result<()> {
     let project = Project::find(cwd).ok();
     if let Some(p) = &project
         && let Some((person, _)) = Keys::new(p).mine().person
@@ -593,17 +598,37 @@ fn join(cwd: &Path, name: Option<String>, no_push: bool) -> Result<()> {
         );
         return Ok(());
     }
-    if let Some(p) = project.clone() {
-        let prompt = if p.recovery_names().is_empty() {
-            "Invite code (hidden; press Enter if you have none): "
-        } else {
-            "Recovery or invite code (hidden; press Enter if you have none): "
+    if let Some(cmd) = cmd {
+        let Some(p) = &project else {
+            return fail(
+                "run keyko join --key-cmd in a project, so it can check that the key is in [people]",
+            );
         };
-        if let Some(code) = read_code(prompt)? {
-            if recovery::is_recovery_code(&code) {
-                return recovery::restore(&p, &code, name.as_deref());
+        return key_cmd::adopt(p, &cmd, name.as_deref());
+    }
+    if let Some(p) = project.clone() {
+        let has_recovery = !p.recovery_names().is_empty();
+        let choice = if std::io::stdin().is_terminal() {
+            key_cmd::ask_source(&p, has_recovery)?
+        } else {
+            key_cmd::Source::Code
+        };
+        match choice {
+            key_cmd::Source::Command => return key_cmd::ask_and_adopt(&p, name.as_deref()),
+            key_cmd::Source::NewKey => {}
+            key_cmd::Source::Code => {
+                let prompt = if has_recovery {
+                    "Recovery or invite code (hidden; press Enter if you have none): "
+                } else {
+                    "Invite code (hidden; press Enter if you have none): "
+                };
+                if let Some(code) = read_code(prompt)? {
+                    if recovery::is_recovery_code(&code) {
+                        return recovery::restore(&p, &code, name.as_deref());
+                    }
+                    return accept_invite(p, &code, no_push);
+                }
             }
-            return accept_invite(p, &code, no_push);
         }
     }
     let name = person_name(name)?;

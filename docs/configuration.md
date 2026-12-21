@@ -146,6 +146,8 @@ Personal key settings live in `$XDG_CONFIG_HOME/keyko/config.toml` (defaults to 
 # ~/.config/keyko/config.toml
 # External command that prints your age private key(s) on stdout (argv list recommended, or shell string).
 # Works with 1Password (`op`), Bitwarden (`bw`), macOS Keychain, GNOME Keyring, pass, etc.
+# `keyko join --key-cmd '<command>'` (or its "Password manager" option) checks the key is yours
+# and writes this line for you, as a shell string.
 key_cmd = ["op", "read", "op://Private/keyko/private-key"]
 
 # Optional: dedicated low-privilege key file used automatically in agent mode (e.g. dev-only key).

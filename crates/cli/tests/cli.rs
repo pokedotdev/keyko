@@ -1769,6 +1769,91 @@ fn invites_someone_who_joins_with_one_command() {
     assert!(!repo.read("secrets/config.toml").contains("carol"));
 }
 
+#[test]
+fn join_adopts_a_command_that_prints_your_key() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    let alice = key();
+    std::fs::write(repo.path("secrets/config.toml"), people_config(&alice)).unwrap();
+    let alice_file = key_file(&repo, "alice", &alice);
+    let mut as_alice = vec![
+        ("KEYKO_KEY_FILE", alice_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    as_alice.extend(GIT_ENV);
+    repo.set_as("dev", "A", "a", &as_alice);
+    let user_config = repo.root.join(".xdg-config/keyko/config.toml");
+    // A new machine: no key file, and key_cmd not configured yet.
+    let mut fresh = vec![("KEYKO_KEY_FILE", ""), ("KEYKO_SERVER", "off")];
+    fresh.extend(GIT_ENV);
+    let cat_alice = format!("cat {alice_file}");
+
+    let mut agent = fresh.clone();
+    agent.push(("CLAUDECODE", "1"));
+    let r = repo.run_env(&["join", "--key-cmd", &cat_alice], "", &agent);
+    assert!(
+        !r.ok() && r.stderr.contains("agents cannot"),
+        "{}",
+        r.stderr
+    );
+    let other_file = key_file(&repo, "other", &key());
+    let mut with_file = fresh.clone();
+    with_file[0] = ("KEYKO_KEY_FILE", other_file.as_str());
+    let r = repo.run_env(&["join", "--key-cmd", &cat_alice], "", &with_file);
+    assert!(
+        !r.ok() && r.stderr.contains("KEYKO_KEY_FILE is set"),
+        "{}",
+        r.stderr
+    );
+    let r = repo.run_env(
+        &["join", "--key-cmd", &format!("cat {other_file}")],
+        "",
+        &fresh,
+    );
+    assert!(
+        !r.ok() && r.stderr.contains("not in [people]"),
+        "{}",
+        r.stderr
+    );
+    let r = repo.run_env(&["join", "--key-cmd", "exit 3"], "", &fresh);
+    assert!(
+        !r.ok() && r.stderr.contains("key_cmd failed"),
+        "{}",
+        r.stderr
+    );
+    let r = repo.run_env(&["join", "bob", "--key-cmd", &cat_alice], "", &fresh);
+    assert!(!r.ok() && r.stderr.contains("not bob's"), "{}", r.stderr);
+    assert!(!user_config.exists());
+
+    // The command prints alice's key: saved as key_cmd (0600), and it opens her files.
+    let r = repo.run_env(&["join", "--key-cmd", &cat_alice], "", &fresh);
+    assert!(r.ok(), "{}", r.stderr);
+    assert!(r.stdout.contains("You are alice"), "{}", r.stdout);
+    let saved = std::fs::read_to_string(&user_config).unwrap();
+    assert!(
+        saved.contains(&format!("key_cmd = \"{cat_alice}\"")),
+        "{saved}"
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&user_config)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let r = repo.run_env(
+        &["run", "dev", "--", "sh", "-c", "test \"$A\" = a"],
+        "",
+        &fresh,
+    );
+    assert!(r.ok(), "{}", r.stderr);
+    let r = repo.run_env(&["join"], "", &fresh);
+    assert!(r.stdout.contains("You are alice"), "{}", r.stdout);
+}
+
 fn recovery_code(stdout: &str) -> String {
     stdout
         .split_whitespace()
