@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use keyko_core::{glob_match, glob_to_regex, is_pq_public_key, is_public_key, valid_name};
 use serde::Deserialize;
 
-use crate::{Result, fail};
+use crate::{Error, Result, fail};
 
 pub const CONFIG_FILE: &str = "config.toml";
 pub const SOPS_FILE: &str = ".sops.yaml";
@@ -613,7 +613,7 @@ impl Project {
                 return Ok(Some(Project {
                     root: dir.to_path_buf(),
                     dir: dir.join("secrets"),
-                    config: Config::parse(&text)?,
+                    config: Config::parse(&text).map_err(|e| e.or_code("CONFIG_INVALID"))?,
                 }));
             }
             at = dir.parent();
@@ -625,10 +625,14 @@ impl Project {
     pub fn find(start: &Path) -> Result<Project> {
         match Self::try_find(start)? {
             Some(project) => Ok(project),
-            None => fail(format!(
-                "no secrets/{CONFIG_FILE} in {} or above it; start one with: keyko init",
-                start.display()
-            )),
+            None => Err(Error::new(
+                "NO_PROJECT",
+                format!(
+                    "no secrets/{CONFIG_FILE} in {} or above it; start one with: keyko init",
+                    start.display()
+                ),
+            )
+            .with_action("keyko init")),
         }
     }
 

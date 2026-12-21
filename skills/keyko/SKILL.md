@@ -9,6 +9,8 @@ Projects with `secrets/config.toml` keep their secrets in git, encrypted with SO
 
 Every keyko error ends with the command that fixes it. When that command is for the user ("ask the user to run it", "ask a maintainer to run"), give it to them verbatim instead of looking for another way.
 
+Prefer `--json` where it applies (`whoami`, `people`, `check`, `recovery`, and the errors of `run`): stdout is one object, `{"ok":true,"data":...}` or `{"ok":false,"error":{"code","message","action"}}`. Decide on `error.code` (for example `AGENT_REFUSED`, `LEVEL_DENIED`, `NO_PERSONAL_KEY`, `TARGET_NOT_FOUND`) rather than on the message, and hand `error.action` to the user verbatim when the code says the step is theirs.
+
 ## Rules
 
 - Never print, echo, log or paste a secret value. Do not run `env`, `printenv`, `set`, `cat` or `sops` on secrets. Do not read `.age/`, `~/.config/keyko/` or any key file.
@@ -61,7 +63,7 @@ By default you cannot open or change existing files of `preview`, `production` o
    keyko sync production/api --dry-run            # if the project pushes it to Dokploy
    ```
 
-`edit`, `sync`, `keygen --level`, `install-hook`, `rotate-level`, `people add`/`invite`/`remove` and accepting invites are refused for agents by default unless explicitly enabled in `[agents].allow` of `secrets/config.toml`. Personal key commands (`keygen --upgrade`, `--lock`, `--unlock`, `--passphrase`) and unlocking passphrase-protected key files are always refused for agents; ask the user to run those commands.
+`edit`, `sync`, `keygen --level`, `install-hook`, `rotate-level`, `people add`/`invite`/`remove` and accepting invites are refused for agents by default unless explicitly enabled in `[agents].allow` of `secrets/config.toml`. Personal key commands (`keygen --upgrade`, `--lock`, `--unlock`, `--passphrase`) and unlocking passphrase-protected key files are always refused for agents; ask the user to run those commands. Recovery codes (`recovery setup`/`verify`/`rotate`/`remove`, `join` with a code) and `join --key-cmd` are always refused too: never ask the user for a recovery code.
 
 ## Getting dev access
 

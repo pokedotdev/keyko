@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::Project;
-use crate::{Result, fail, warn};
+use crate::{Error, Result, fail, fail_code, warn};
 
 /// What sops gets in its environment.
 #[derive(Clone)]
@@ -494,7 +494,10 @@ pub fn read_passphrase(prompt: &str) -> Result<Zeroizing<String>> {
             .map_err(|e| format!("cannot read passphrase: {e}"))?;
         return Ok(Zeroizing::new(pass));
     }
-    fail("key file is passphrase-protected; run in a terminal or set KEYKO_PASSPHRASE")
+    fail_code(
+        "PASSPHRASE_REQUIRED",
+        "key file is passphrase-protected; run in a terminal or set KEYKO_PASSPHRASE",
+    )
 }
 
 /// Reads and confirms a new passphrase from `KEYKO_PASSPHRASE` or hidden terminal prompts.
@@ -614,11 +617,15 @@ impl KeyFile {
                 }));
             }
             if is_agent() {
-                return fail(format!(
-                    "your key file {} is passphrase-protected; agents cannot unlock it — ask the user to run it: {}",
-                    path.display(),
-                    this_command()
-                ));
+                return Err(Error::new(
+                    "AGENT_REFUSED",
+                    format!(
+                        "your key file {} is passphrase-protected; agents cannot unlock it — ask the user to run it: {}",
+                        path.display(),
+                        this_command()
+                    ),
+                )
+                .with_action(this_command()));
             }
             let pass = read_passphrase(&format!("Passphrase for {}: ", path.display()))?;
             let plain = decrypt_passphrase(&text, &pass)?;
@@ -687,11 +694,15 @@ impl KeyFile {
         match &self.source {
             KeySource::File(path) => {
                 if is_agent() {
-                    return fail(format!(
-                        "your key file {} is passphrase-protected; agents cannot unlock it — ask the user to run it: {}",
-                        path.display(),
-                        this_command()
-                    ));
+                    return Err(Error::new(
+                        "AGENT_REFUSED",
+                        format!(
+                            "your key file {} is passphrase-protected; agents cannot unlock it — ask the user to run it: {}",
+                            path.display(),
+                            this_command()
+                        ),
+                    )
+                    .with_action(this_command()));
                 }
                 let text = std::fs::read_to_string(path)
                     .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -705,11 +716,15 @@ impl KeyFile {
             }
             KeySource::Command { cmd, allow_agent } => {
                 if is_agent() && !allow_agent {
-                    return fail(format!(
-                        "your key is provided by key_cmd; agents cannot invoke it by default (configure agent_key_file or allow_agent_key_cmd = true in {}) — ask the user to run it: {}",
-                        user_config_file().display(),
-                        this_command()
-                    ));
+                    return Err(Error::new(
+                        "AGENT_REFUSED",
+                        format!(
+                            "your key is provided by key_cmd; agents cannot invoke it by default (configure agent_key_file or allow_agent_key_cmd = true in {}) — ask the user to run it: {}",
+                            user_config_file().display(),
+                            this_command()
+                        ),
+                    )
+                    .with_action(this_command()));
                 }
                 let (private, _) = cmd.execute()?;
                 Ok(private)
@@ -752,9 +767,16 @@ impl Mine {
 }
 
 /// A command line to repeat, for error messages: `keyko run production/api -- ./deploy.sh`.
+/// Leaves out keyko's own `--json`, which the person who runs it does not need.
 pub fn this_command() -> String {
+    let mut own = true;
     std::iter::once("keyko".to_string())
-        .chain(std::env::args().skip(1).map(|a| shell_quote(&a)))
+        .chain(std::env::args().skip(1).filter_map(|a| {
+            if a == "--" {
+                own = false;
+            }
+            (!(own && a == "--json")).then(|| shell_quote(&a))
+        }))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -946,12 +968,16 @@ impl<'a> Keys<'a> {
         if self.agent
             && let Some(level) = levels.iter().find(|l| !config.agents.allows_level(l))
         {
-            return fail(format!(
-                "agents can only open {} files, and this needs level {level}; \
-                 ask the user to run it: {}",
-                config.agents.allowed_files_desc(),
-                this_command()
-            ));
+            return Err(Error::new(
+                "AGENT_REFUSED",
+                format!(
+                    "agents can only open {} files, and this needs level {level}; \
+                     ask the user to run it: {}",
+                    config.agents.allowed_files_desc(),
+                    this_command()
+                ),
+            )
+            .with_action(this_command()));
         }
         let mine = self.try_mine()?;
         let person = mine
@@ -981,7 +1007,7 @@ impl<'a> Keys<'a> {
             missing.into_iter().partition(|l| config.is_shared(l));
         if let Some(level) = personal.first() {
             if !has_break_glass {
-                return fail(self.no_access(&mine, level));
+                return Err(self.no_access(&mine, level));
             }
             use_break_glass = true;
         }
@@ -1003,22 +1029,30 @@ impl<'a> Keys<'a> {
                 }
                 None if has_break_glass => use_break_glass = true,
                 None if !config.holders(shared.first().unwrap()).is_empty() => {
-                    return fail(self.no_access(&mine, shared.first().unwrap()));
+                    return Err(self.no_access(&mine, shared.first().unwrap()));
                 }
                 None if self.agent => {
-                    return fail(format!(
-                        "agents need the key server or a personal key for {}, \
-                         and this project has no key server; run: keyko join",
-                        config.agents.levels_summary()
-                    ));
+                    return Err(Error::new(
+                        "NO_PERSONAL_KEY",
+                        format!(
+                            "agents need the key server or a personal key for {}, \
+                             and this project has no key server; run: keyko join",
+                            config.agents.levels_summary()
+                        ),
+                    )
+                    .with_action("keyko join"));
                 }
                 None => {
-                    return fail(format!(
-                        "this project has no key server and there is no break-glass key at {}; \
-                         to open files with your own key, run: {}",
-                        break_glass.display(),
-                        self.project.join_hint()
-                    ));
+                    return Err(Error::new(
+                        "NO_PERSONAL_KEY",
+                        format!(
+                            "this project has no key server and there is no break-glass key at {}; \
+                             to open files with your own key, run: {}",
+                            break_glass.display(),
+                            self.project.join_hint()
+                        ),
+                    )
+                    .with_action("keyko join"));
                 }
             }
         }
@@ -1050,29 +1084,50 @@ impl<'a> Keys<'a> {
     }
 
     /// Why you cannot open a level through `[people]`, and the command that fixes it.
-    pub fn no_access(&self, mine: &Mine, level: &str) -> String {
+    pub fn no_access(&self, mine: &Mine, level: &str) -> Error {
         let project = &self.project.config.project;
         let key_desc = personal_key_label(self.agent);
         if mine.blocked_break_glass {
-            return format!(
-                "your key file {key_desc} holds a break-glass key, which agents do not use by default; give the agent \
-                 a personal key with level {level} (keyko join, with KEYKO_KEY_FILE set to a new file)"
+            return Error::new(
+                "AGENT_REFUSED",
+                format!(
+                    "your key file {key_desc} holds a break-glass key, which agents do not use by default; give the agent \
+                     a personal key with level {level} (keyko join, with KEYKO_KEY_FILE set to a new file)"
+                ),
             );
         }
         match (&mine.person, mine.public()) {
-            (Some((name, _)), _) => format!(
-                "{name} does not have level {level} of {project}; ask a maintainer to run: \
-                 keyko people add {name} --levels {level}"
-            ),
-            (None, Some(public)) => format!(
-                "your key is not in [people] of secrets/config.toml; ask a maintainer to run: \
-                 keyko people add {} {public} --levels {level}",
-                suggested_name()
-            ),
-            (None, None) => format!(
-                "level {level} of {project} opens with personal keys, and you have none at {key_desc}; run: {}",
-                self.project.join_hint()
-            ),
+            (Some((name, _)), _) => {
+                let fix = format!("keyko people add {name} --levels {level}");
+                Error::new(
+                    "LEVEL_DENIED",
+                    format!(
+                        "{name} does not have level {level} of {project}; ask a maintainer to run: {fix}"
+                    ),
+                )
+                .with_action(fix)
+            }
+            (None, Some(public)) => {
+                let fix = format!(
+                    "keyko people add {} {public} --levels {level}",
+                    suggested_name()
+                );
+                Error::new(
+                    "NOT_IN_PEOPLE",
+                    format!(
+                        "your key is not in [people] of secrets/config.toml; ask a maintainer to run: {fix}"
+                    ),
+                )
+                .with_action(fix)
+            }
+            (None, None) => Error::new(
+                "NO_PERSONAL_KEY",
+                format!(
+                    "level {level} of {project} opens with personal keys, and you have none at {key_desc}; run: {}",
+                    self.project.join_hint()
+                ),
+            )
+            .with_action("keyko join"),
         }
     }
 
@@ -1158,7 +1213,7 @@ fn get_json<T: serde::de::DeserializeOwned>(server: &str, url: &str) -> Result<T
         ));
     }
     serde_json::from_str(&body)
-        .map_err(|e| format!("the key server sent an unexpected answer: {e}"))
+        .map_err(|e| format!("the key server sent an unexpected answer: {e}").into())
 }
 
 #[cfg(test)]

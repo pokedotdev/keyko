@@ -10,14 +10,86 @@ mod dokploy;
 mod dotenv;
 mod http;
 mod keys;
+mod output;
 mod sops;
 
 use clap::{Parser, Subcommand};
 
-pub type Result<T> = std::result::Result<T, String>;
+/// An error: a message for people and, for `--json`, a stable code and the command that fixes
+/// it. The codes are listed in docs/commands.md; never rename one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error {
+    /// `ERROR` when nothing more specific applies.
+    pub code: &'static str,
+    pub message: String,
+    /// A command that fixes it, when there is one.
+    pub action: Option<String>,
+}
+
+/// The code of an error already reported (as text or JSON), which `main` does not print again.
+pub const REPORTED: &str = "REPORTED";
+
+impl Error {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Error {
+        Error {
+            code,
+            message: message.into(),
+            action: None,
+        }
+    }
+
+    pub fn with_action(mut self, action: impl Into<String>) -> Error {
+        self.action = Some(action.into());
+        self
+    }
+
+    /// Gives an uncoded error a code, keeping a more specific one.
+    pub fn or_code(mut self, code: &'static str) -> Error {
+        if self.code == "ERROR" {
+            self.code = code;
+        }
+        self
+    }
+
+    /// An error whose output was already printed.
+    pub fn reported() -> Error {
+        Error::new(REPORTED, "")
+    }
+
+    /// Whether the message contains `text`, as tests check.
+    #[cfg(test)]
+    pub fn contains(&self, text: &str) -> bool {
+        self.message.contains(text)
+    }
+}
+
+impl From<String> for Error {
+    fn from(message: String) -> Self {
+        Error::new("ERROR", message)
+    }
+}
+
+impl From<&str> for Error {
+    fn from(message: &str) -> Self {
+        Error::new("ERROR", message)
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
 
 pub fn fail<T>(message: impl Into<String>) -> Result<T> {
-    Err(message.into())
+    Err(Error::from(message.into()))
+}
+
+/// Fails with a stable code (see `Error`).
+pub fn fail_code<T>(code: &'static str, message: impl Into<String>) -> Result<T> {
+    Err(Error::new(code, message))
 }
 
 pub fn warn(message: &str) {
@@ -48,6 +120,11 @@ pub fn info(message: &str) {
 #[derive(Parser)]
 #[command(version, about, long_about)]
 struct Cli {
+    /// Machine-readable output on stdout: `{"version":1,"ok":...,"data":...}` or, on failure,
+    /// `"error":{"code","message","action"}`. For check, whoami, people, recovery, audit, and
+    /// the errors of run.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -218,9 +295,6 @@ enum Cmd {
         /// Skip network checks (OSV.dev and GitHub Releases) and run local hygiene checks only.
         #[arg(long)]
         offline: bool,
-        /// Print a machine-readable JSON report to stdout.
-        #[arg(long)]
-        json: bool,
         /// Treat warnings (upstream advisories, legacy keys, outdated versions, aged secrets) as failures.
         #[arg(long)]
         strict: bool,
@@ -321,10 +395,33 @@ enum PairCmd {
 
 fn main() {
     adopt_old_env_names();
-    let cli = Cli::parse();
-    if let Err(message) = commands::dispatch(cli.command) {
-        if !message.is_empty() {
-            eprintln!("keyko: {message}");
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e)
+            if std::env::args().any(|a| a == "--json")
+                && !matches!(
+                    e.kind(),
+                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                ) =>
+        {
+            let text = e.render().to_string();
+            let first = text.lines().next().unwrap_or("invalid arguments");
+            output::print_error(&Error::new(
+                "USAGE",
+                first.trim_start_matches("error: ").to_string(),
+            ));
+            std::process::exit(2);
+        }
+        Err(e) => e.exit(),
+    };
+    output::set_json(cli.json);
+    if let Err(err) = commands::dispatch(cli.command) {
+        if err.code != REPORTED {
+            if output::json() {
+                output::print_error(&err);
+            } else if !err.message.is_empty() {
+                eprintln!("keyko: {}", err.message);
+            }
         }
         std::process::exit(1);
     }
