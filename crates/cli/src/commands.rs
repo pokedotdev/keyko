@@ -20,7 +20,9 @@ use crate::keys::{
     this_command, to_name,
 };
 use crate::sops::{Sops, path_str};
-use crate::{Cmd, PairCmd, PeopleCmd, Result, dotenv, fail, info};
+use crate::{Cmd, PairCmd, PeopleCmd, RecoveryCmd, Result, dotenv, fail, info};
+
+mod recovery;
 
 pub fn dispatch(cmd: Cmd) -> Result<()> {
     let cwd = std::env::current_dir().map_err(|e| format!("no current directory: {e}"))?;
@@ -66,6 +68,7 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
             unreachable!("handled above")
         }
         Cmd::People { full, cmd } => ctx.people(cmd.unwrap_or(PeopleCmd::List { full }), full),
+        Cmd::Recovery { cmd } => ctx.recovery(cmd),
         Cmd::Run {
             target,
             optional,
@@ -620,10 +623,14 @@ fn join(cwd: &Path, name: Option<String>, no_push: bool) -> Result<()> {
 
 /// An invite code: asked for (hidden) on a terminal, else read from stdin. None when empty.
 fn read_invite_code() -> Result<Option<zeroize::Zeroizing<String>>> {
+    read_code("Invite code (hidden; press Enter if you have none): ")
+}
+
+/// A code: asked for (hidden) on a terminal, else read from stdin. None when empty.
+fn read_code(prompt: &str) -> Result<Option<zeroize::Zeroizing<String>>> {
     let code = if std::io::stdin().is_terminal() {
         zeroize::Zeroizing::new(
-            rpassword::prompt_password("Invite code (hidden; press Enter if you have none): ")
-                .map_err(|e| format!("cannot read the code: {e}"))?,
+            rpassword::prompt_password(prompt).map_err(|e| format!("cannot read the code: {e}"))?,
         )
     } else {
         let mut code = zeroize::Zeroizing::new(String::new());

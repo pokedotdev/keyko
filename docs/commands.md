@@ -35,6 +35,11 @@ A `<target>` names a `.env` file under `secrets/`: `dev`, `production/api`, `aut
 | `people add NAME [KEY] [--levels L,...]` | Adds someone (level `dev` unless told otherwise), gives them more levels, or replaces their key; re-encrypts the files they can now open. |
 | `people invite NAME [--levels L,...] [--any-level] [--no-push]` | Adds someone new under a key made for them, re-encrypts their files, commits `secrets/` and pushes it (`--no-push`: commit only), and prints a one-time code for `keyko join`. Level `dev` unless told otherwise; other levels need `--any-level`. Refuses when `secrets/` has uncommitted changes. |
 | `people remove NAME [--levels L,...]` | Removes someone, or only some of their levels: their files get new data keys and lose their key, and it lists the values to rotate. |
+| `recovery` | Who has a recovery file in `secrets/recovery/`, and whether yours is pushed. |
+| `recovery setup [--no-push]` | Encrypts your personal key with a recovery code into `secrets/recovery/<you>.age` (age scrypt; `age -d` with the code opens it too), commits `secrets/` and pushes it, and prints the code once. Asks for a code you already use in another project (Enter for a new one). The code opens your key, so every level you have in every project: keep it like the key. Refuses under coding agents. |
+| `recovery verify [NAME]` | Asks for a recovery code and checks that it opens the file and that the file holds the person's current key. Changes nothing. |
+| `recovery rotate [--no-push]` | Replaces your recovery file with one for a new code. The old code still opens the old file in git history: if it leaked, replace your key instead. |
+| `recovery remove [NAME] [--no-push]` | Deletes a recovery file (default: yours), commits and pushes `secrets/`. Same git history caveat. |
 | `whoami` | Who you are in `[people]`, and who the key server sees you as and which levels it gives you. |
 
 See [People](people.md).

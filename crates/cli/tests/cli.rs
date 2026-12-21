@@ -1769,6 +1769,147 @@ fn invites_someone_who_joins_with_one_command() {
     assert!(!repo.read("secrets/config.toml").contains("carol"));
 }
 
+fn recovery_code(stdout: &str) -> String {
+    stdout
+        .split_whitespace()
+        .find(|w| w.starts_with("KEYKO-RECOVERY-"))
+        .unwrap_or_else(|| panic!("no recovery code in {stdout}"))
+        .to_string()
+}
+
+#[test]
+fn recovery_codes_hold_your_key_in_secrets_recovery() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    let alice = key();
+    std::fs::write(repo.path("secrets/config.toml"), people_config(&alice)).unwrap();
+    let alice_file = key_file(&repo, "alice", &alice);
+    let mut as_alice = vec![
+        ("KEYKO_KEY_FILE", alice_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    as_alice.extend(GIT_ENV);
+    repo.set_as("dev", "A", "a", &as_alice);
+    let remote = repo._tmp.path().join("remote.git");
+    git_out(
+        repo._tmp.path(),
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            remote.to_str().unwrap(),
+        ],
+    );
+    git_out(
+        &repo.root,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git_out(&repo.root, &["add", "secrets"]);
+    git_out(&repo.root, &["commit", "-q", "-m", "secrets"]);
+    git_out(&repo.root, &["push", "-q", "-u", "origin", "main"]);
+    let file = "secrets/recovery/alice.age";
+
+    // Never under an agent, whatever [agents] allows.
+    let mut agent = as_alice.clone();
+    agent.push(("CLAUDECODE", "1"));
+    let r = repo.run_env(&["recovery", "setup"], "", &agent);
+    assert!(
+        !r.ok() && r.stderr.contains("never pass through an agent"),
+        "{}",
+        r.stderr
+    );
+    assert!(!repo.path(file).exists());
+
+    // Setup: a new code on stdout, the file committed and pushed, check still clean.
+    let r = repo.run_env(&["recovery", "setup"], "", &as_alice);
+    assert!(r.ok(), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("committed and pushed secrets/"),
+        "{}",
+        r.stderr
+    );
+    let code = recovery_code(&r.stdout);
+    assert!(
+        repo.read(file)
+            .starts_with("-----BEGIN AGE ENCRYPTED FILE-----")
+    );
+    assert!(!repo.read(file).contains(&alice.public));
+    let r = repo.run_env(&["check"], "", &as_alice);
+    assert!(r.ok(), "{}", r.stderr);
+    let r = repo.run_env(&["recovery"], "", &as_alice);
+    assert!(r.stdout.contains("alice  (you, pushed)"), "{}", r.stdout);
+    let r = repo.run_env(&["recovery", "setup"], "", &as_alice);
+    assert!(
+        !r.ok() && r.stderr.contains("keyko recovery rotate"),
+        "{}",
+        r.stderr
+    );
+
+    // Verify: the code in any case opens it; another code or a typo does not.
+    let r = repo.run_env(&["recovery", "verify"], &code.to_lowercase(), &as_alice);
+    assert!(r.ok(), "{}", r.stderr);
+    assert!(r.stderr.contains("current key"), "{}", r.stderr);
+    let mut typo = code.clone();
+    let last = typo.pop().unwrap();
+    typo.push(if last == '0' { '1' } else { '0' });
+    let r = repo.run_env(&["recovery", "verify"], &typo, &as_alice);
+    assert!(!r.ok() && r.stderr.contains("typo"), "{}", r.stderr);
+    let r = repo.run_env(&["recovery", "verify"], "KEYKO-INVITE-X", &as_alice);
+    assert!(
+        !r.ok() && r.stderr.contains("not a recovery code"),
+        "{}",
+        r.stderr
+    );
+
+    // Rotate: a new code; the old one no longer opens the current file.
+    let r = repo.run_env(&["recovery", "rotate"], "", &as_alice);
+    assert!(r.ok(), "{}", r.stderr);
+    assert!(r.stderr.contains("git history"), "{}", r.stderr);
+    let rotated = recovery_code(&r.stdout);
+    assert_ne!(rotated, code);
+    let r = repo.run_env(&["recovery", "verify"], &code, &as_alice);
+    assert!(
+        !r.ok() && r.stderr.contains("does not open"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        repo.run_env(&["recovery", "verify"], &rotated, &as_alice)
+            .ok()
+    );
+
+    // Remove, then set up again reusing a code from another project.
+    let r = repo.run_env(&["recovery", "remove"], "", &as_alice);
+    assert!(r.ok(), "{}", r.stderr);
+    assert!(!repo.path(file).exists());
+    let r = repo.run_env(&["recovery", "setup"], &code, &as_alice);
+    assert!(r.ok(), "{}", r.stderr);
+    assert!(!r.stdout.contains("KEYKO-RECOVERY-"), "{}", r.stdout);
+    assert!(repo.run_env(&["recovery", "verify"], &code, &as_alice).ok());
+    let log = git_out(&repo.root, &["log", "--format=%s", "-4"]);
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        [
+            "secrets: add recovery file of alice",
+            "secrets: remove recovery file of alice",
+            "secrets: rotate recovery file of alice",
+            "secrets: add recovery file of alice",
+        ]
+    );
+
+    // A file for a replaced key is stale.
+    let config = repo
+        .read("secrets/config.toml")
+        .replace(&alice.public, &key().public);
+    std::fs::write(repo.path("secrets/config.toml"), config).unwrap();
+    let r = repo.run_env(&["recovery", "verify", "alice"], &code, &as_alice);
+    assert!(!r.ok() && r.stderr.contains("old key"), "{}", r.stderr);
+}
+
 #[test]
 fn mixes_people_with_level_keys_from_the_key_server() {
     if !has_sops() {
