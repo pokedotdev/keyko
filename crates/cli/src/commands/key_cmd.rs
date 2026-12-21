@@ -102,10 +102,14 @@ pub(super) fn ask_source(project: &Project, has_recovery: bool) -> Result<Source
 /// Agents never choose where your key comes from.
 fn refuse_agent() -> Result<()> {
     if crate::keys::is_agent() {
-        return fail(format!(
-            "agents cannot choose where your key comes from; ask the user to run it: {}",
-            this_command()
-        ));
+        return Err(Error::new(
+            "AGENT_REFUSED",
+            format!(
+                "agents cannot choose where your key comes from; ask the user to run it: {}",
+                this_command()
+            ),
+        )
+        .with_action(this_command()));
     }
     Ok(())
 }

@@ -67,6 +67,10 @@ Personal key management (`keygen --upgrade`, `--lock`, `--unlock`, `--passphrase
 
   Set the last line of `agent-key.txt` as `SOPS_AGE_KEY` in the agent's environment, and delete the file.
 
+## Structured output
+
+Agents should pass `--json` (see [JSON output](commands.md#json-output---json)): `whoami --json` says who they are and what they may open, and a failing `run --json` returns a stable `error.code` (`AGENT_REFUSED`, `LEVEL_DENIED`, `NO_PERSONAL_KEY`, ...) with an `action`, the exact command to hand to the user, instead of text to interpret.
+
 ## The agent skill
 
 [`skills/keyko/SKILL.md`](../skills/keyko/SKILL.md) follows the standard Agent Skills format and teaches this workflow: run with allowed secrets, set random values, check before committing, and hand restricted operations to a person as ready-to-run commands. Copy it into your project's standard skills folder (or your agent's folder, such as `.claude/skills/keyko/`):

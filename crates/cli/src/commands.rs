@@ -20,12 +20,34 @@ use crate::keys::{
     this_command, to_name,
 };
 use crate::sops::{Sops, path_str};
-use crate::{Cmd, PairCmd, PeopleCmd, RecoveryCmd, Result, dotenv, fail, info};
+use crate::{Cmd, Error, PairCmd, PeopleCmd, RecoveryCmd, Result, dotenv, fail, fail_code, info};
 
 mod key_cmd;
 mod recovery;
 
+/// The commands `--json` covers: their output, or for `run` its own errors.
+fn json_supported(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Check { remote: false, .. }
+            | Cmd::Whoami
+            | Cmd::People {
+                cmd: None | Some(PeopleCmd::List { .. }),
+                ..
+            }
+            | Cmd::Recovery { cmd: None }
+            | Cmd::Audit { .. }
+            | Cmd::Run { .. }
+    )
+}
+
 pub fn dispatch(cmd: Cmd) -> Result<()> {
+    if crate::output::json() && !json_supported(&cmd) {
+        return fail_code(
+            "JSON_UNSUPPORTED",
+            "--json works with check (without --remote), whoami, people, recovery, audit and run",
+        );
+    }
     let cwd = std::env::current_dir().map_err(|e| format!("no current directory: {e}"))?;
     let cwd = cwd.canonicalize().unwrap_or(cwd);
     let cmd = match cmd {
@@ -44,7 +66,6 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
         } => return keygen_unlock(out),
         Cmd::Audit {
             offline,
-            json,
             strict,
             no_cache,
         } => {
@@ -52,7 +73,7 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
                 &cwd,
                 crate::audit::AuditOptions {
                     offline,
-                    json,
+                    json: crate::output::json(),
                     strict,
                     no_cache,
                 },
@@ -159,11 +180,11 @@ struct Ctx {
 }
 
 fn read(file: &Path) -> Result<String> {
-    std::fs::read_to_string(file).map_err(|e| format!("cannot read {}: {e}", file.display()))
+    std::fs::read_to_string(file).map_err(|e| format!("cannot read {}: {e}", file.display()).into())
 }
 
 fn write(file: &Path, text: &str) -> Result<()> {
-    std::fs::write(file, text).map_err(|e| format!("cannot write {}: {e}", file.display()))
+    std::fs::write(file, text).map_err(|e| format!("cannot write {}: {e}", file.display()).into())
 }
 
 /// Ends text with exactly one newline.
@@ -273,7 +294,7 @@ fn write_private_new(file: &Path, content: &str) -> Result<()> {
         .open(file)
         .map_err(|e| format!("cannot create {}: {e}", file.display()))?;
     f.write_all(content.as_bytes())
-        .map_err(|e| format!("cannot write {}: {e}", file.display()))
+        .map_err(|e| format!("cannot write {}: {e}", file.display()).into())
 }
 
 const NAME_RULE: &str =
@@ -364,9 +385,11 @@ fn write_private_replace(file: &Path, content: &str) -> Result<()> {
 /// unmigrated projects still open), and updates the current project if inside one.
 fn keygen_upgrade(cwd: &Path) -> Result<()> {
     if crate::keys::is_agent() {
-        return fail(
+        return Err(Error::new(
+            "AGENT_REFUSED",
             "agents cannot upgrade personal keys; ask the user to run it: keyko keygen --upgrade",
-        );
+        )
+        .with_action("keyko keygen --upgrade"));
     }
     let path = match resolve_personal_key_source(false)? {
         PersonalKeySource::Command { .. } => {
@@ -460,7 +483,7 @@ fn keygen_upgrade(cwd: &Path) -> Result<()> {
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        crate::warn(&e);
+                        crate::warn(&e.message);
                         println!(
                             "Ask a maintainer of {} to run:\n\n  keyko people add {name} {pq_pub}",
                             ctx.config().project
@@ -496,7 +519,11 @@ fn keygen_upgrade(cwd: &Path) -> Result<()> {
 /// Encrypts an existing key file with a passphrase and writes a `.pub` sidecar.
 fn keygen_lock(out: Option<PathBuf>) -> Result<()> {
     if crate::keys::is_agent() {
-        return fail("agents cannot lock key files; ask the user to run it: keyko keygen --lock");
+        return Err(Error::new(
+            "AGENT_REFUSED",
+            "agents cannot lock key files; ask the user to run it: keyko keygen --lock",
+        )
+        .with_action("keyko keygen --lock"));
     }
     let path = match out {
         Some(p) => p,
@@ -536,9 +563,11 @@ fn keygen_lock(out: Option<PathBuf>) -> Result<()> {
 /// Decrypts a passphrase-protected key file back to plaintext mode 0600 and removes its `.pub` sidecar.
 fn keygen_unlock(out: Option<PathBuf>) -> Result<()> {
     if crate::keys::is_agent() {
-        return fail(
+        return Err(Error::new(
+            "AGENT_REFUSED",
             "agents cannot unlock key files; ask the user to run it: keyko keygen --unlock",
-        );
+        )
+        .with_action("keyko keygen --unlock"));
     }
     let path = match out {
         Some(p) => p,
@@ -687,7 +716,11 @@ fn invited_as(project: &Project, public: &str) -> Option<String> {
 /// keys, then commits secrets/ and pushes it.
 fn accept_invite(project: Project, code: &str, no_push: bool) -> Result<()> {
     if crate::keys::is_agent() && !project.config.agents.allows(AgentCapability::Invite) {
-        return fail("agents cannot accept an invite; ask the user to run: keyko join");
+        return Err(Error::new(
+            "AGENT_REFUSED",
+            "agents cannot accept an invite; ask the user to run: keyko join",
+        )
+        .with_action("keyko join"));
     }
     let Some((private, public)) = parse_invite_code(code) else {
         return fail(format!(
@@ -867,13 +900,19 @@ impl Ctx {
         let inside =
             file.starts_with(dir) && !self.project.rel(&file).split('/').any(|c| c == "..");
         if !inside || file.extension().is_none_or(|e| e != "env") {
-            return fail(format!("{arg} is not a .env file under secrets/"));
+            return fail_code(
+                "INVALID_TARGET",
+                format!("{arg} is not a .env file under secrets/"),
+            );
         }
         if file.starts_with(self.project.recovery_dir()) {
-            return fail(format!(
-                "{arg} is under secrets/{}/, which keyko reserves for recovery files",
-                crate::config::RECOVERY_DIR
-            ));
+            return fail_code(
+                "INVALID_TARGET",
+                format!(
+                    "{arg} is under secrets/{}/, which keyko reserves for recovery files",
+                    crate::config::RECOVERY_DIR
+                ),
+            );
         }
         Ok(file)
     }
@@ -881,11 +920,15 @@ impl Ctx {
     fn existing(&self, arg: &str) -> Result<PathBuf> {
         let file = self.resolve(arg)?;
         if !file.is_file() {
-            return fail(format!(
-                "{} does not exist; keyko set {} NAME creates it",
-                self.project.show(&file),
-                shell_quote(arg)
-            ));
+            let fix = format!("keyko set {} NAME", shell_quote(arg));
+            return Err(Error::new(
+                "TARGET_NOT_FOUND",
+                format!(
+                    "{} does not exist; {fix} creates it",
+                    self.project.show(&file)
+                ),
+            )
+            .with_action(fix));
         }
         Ok(file)
     }
@@ -895,7 +938,7 @@ impl Ctx {
         let key = self.key_for(keys, file)?;
         self.sops()?
             .decrypt(&key, file)
-            .map_err(|_| self.cannot_open(keys, file))
+            .map_err(|_| Error::new("DECRYPT_FAILED", self.cannot_open(keys, file)))
     }
 
     fn cannot_open(&self, keys: &Keys, file: &Path) -> String {
@@ -949,11 +992,15 @@ impl Ctx {
             .env_remove("TIERKEY_PASSPHRASE");
         if !file.is_file() {
             if !optional {
-                return fail(format!(
-                    "{} does not exist; create it with: keyko set {} NAME (or run with --optional)",
-                    self.project.show(&file),
-                    shell_quote(target)
-                ));
+                let fix = format!("keyko set {} NAME", shell_quote(target));
+                return Err(Error::new(
+                    "TARGET_NOT_FOUND",
+                    format!(
+                        "{} does not exist; create it with: {fix} (or run with --optional)",
+                        self.project.show(&file)
+                    ),
+                )
+                .with_action(fix));
             }
             // An environment that has not moved its secrets to git keeps its platform's variables.
             info(&format!(
@@ -968,7 +1015,7 @@ impl Ctx {
         // The command replaces this process: its arguments pass through untouched, and the values
         // exist only in its environment.
         let err = command.exec();
-        fail(format!("cannot run {}: {err}", cmd[0]))
+        fail_code("EXEC_FAILED", format!("cannot run {}: {err}", cmd[0]))
     }
 
     fn ensure_file_pq(&self, file: &Path) -> Result<()> {
@@ -1054,10 +1101,14 @@ impl Ctx {
 
     fn edit(&self, target: &str) -> Result<()> {
         if crate::keys::is_agent() && !self.config().agents.allows(AgentCapability::Edit) {
-            return fail(format!(
-                "agents cannot open decrypted files; change one value with: keyko set {} NAME",
-                shell_quote(target)
-            ));
+            return Err(Error::new(
+                "AGENT_REFUSED",
+                format!(
+                    "agents cannot open decrypted files; change one value with: keyko set {} NAME",
+                    shell_quote(target)
+                ),
+            )
+            .with_action(format!("keyko set {} NAME", shell_quote(target))));
         }
         let file = self.existing(target)?;
         self.ensure_file_pq(&file)?;
@@ -1067,8 +1118,31 @@ impl Ctx {
     }
 
     fn check(&self, strict: bool) -> Result<()> {
+        let findings = inspect_project(&self.project, strict)?;
+        let errors = findings
+            .iter()
+            .filter(|f| f.severity == CheckSeverity::Error)
+            .count();
+        if crate::output::json() {
+            let data = serde_json::json!({
+                "findings": findings.iter().map(|f| serde_json::json!({
+                    "severity": match f.severity {
+                        CheckSeverity::Error => "error",
+                        CheckSeverity::Warning => "warning",
+                    },
+                    "message": f.message,
+                    "remediation": f.remediation,
+                })).collect::<Vec<_>>(),
+            });
+            if errors > 0 {
+                let err = Error::new("CHECK_FAILED", format!("check found {errors} errors"));
+                return Err(crate::output::print_failed_report(data, &err));
+            }
+            crate::output::print_data(data);
+            return Ok(());
+        }
         let mut failed = false;
-        for finding in inspect_project(&self.project, strict)? {
+        for finding in findings {
             match finding.severity {
                 CheckSeverity::Error => {
                     eprintln!("keyko: {}", finding.message);
@@ -1078,7 +1152,7 @@ impl Ctx {
             }
         }
         if failed {
-            return fail("check failed");
+            return fail_code("CHECK_FAILED", "check failed");
         }
         info("ok");
         Ok(())
@@ -1511,9 +1585,11 @@ impl Ctx {
 
     fn keygen_break_glass(&self, out: Option<PathBuf>, passphrase: bool) -> Result<()> {
         if passphrase && crate::keys::is_agent() {
-            return fail(
+            return Err(Error::new(
+                "AGENT_REFUSED",
                 "agents cannot create passphrase-protected keys; ask the user to run it: keyko keygen --passphrase",
-            );
+            )
+            .with_action("keyko keygen --passphrase"));
         }
         let file = out.unwrap_or_else(|| Keys::new(&self.project).break_glass_file());
         if file.exists() {
@@ -1641,10 +1717,14 @@ impl Ctx {
 
     fn refuse_agent(&self, capability: AgentCapability, what: &str) -> Result<()> {
         if crate::keys::is_agent() && !self.config().agents.allows(capability) {
-            return fail(format!(
-                "agents cannot {what}; ask the user to run it: {}",
-                this_command()
-            ));
+            return Err(Error::new(
+                "AGENT_REFUSED",
+                format!(
+                    "agents cannot {what}; ask the user to run it: {}",
+                    this_command()
+                ),
+            )
+            .with_action(this_command()));
         }
         Ok(())
     }
@@ -1772,6 +1852,47 @@ impl Ctx {
     fn whoami(&self) -> Result<()> {
         let keys = Keys::new(&self.project);
         let mine = keys.try_mine()?;
+        let json = crate::output::json();
+        let mut data = serde_json::json!({
+            "project": self.config().project,
+            "person": mine.person.as_ref().map(|(n, _)| n),
+            "levels": mine.person.as_ref().map(|(n, _)| &self.config().people[n].levels),
+            "public_key": mine.public(),
+            "key_source": personal_key_label(keys.agent),
+            "agent": keys.agent,
+            "agent_levels": keys.agent.then(|| self.config().agents.levels_summary()),
+            "key_server": null,
+        });
+        let no_key = || {
+            Error::new(
+                "NO_PERSONAL_KEY",
+                format!(
+                    "you have no key at {} and this project has no key server; run: {}",
+                    personal_key_label(keys.agent),
+                    self.project.join_hint()
+                ),
+            )
+            .with_action("keyko join")
+        };
+        if json {
+            if keys.server().is_none() {
+                if mine.public().is_none() {
+                    return Err(no_key());
+                }
+            } else {
+                data["key_server"] = match keys.access() {
+                    Ok(access) => serde_json::json!({
+                        "login": access.login,
+                        "project": access.project,
+                        "levels": access.levels,
+                    }),
+                    Err(e) if mine.person.is_some() => serde_json::json!({ "error": e.message }),
+                    Err(e) => return Err(e),
+                };
+            }
+            crate::output::print_data(data);
+            return Ok(());
+        }
         match (&mine.person, mine.public()) {
             (Some((name, _)), _) => println!(
                 "person: {name} (levels: {})",
@@ -1786,18 +1907,14 @@ impl Ctx {
         }
         let Some(_) = keys.server() else {
             if mine.public().is_none() {
-                return fail(format!(
-                    "you have no key at {} and this project has no key server; run: {}",
-                    personal_key_label(keys.agent),
-                    self.project.join_hint()
-                ));
+                return Err(no_key());
             }
             return Ok(());
         };
         let access = match keys.access() {
             Ok(access) => access,
             Err(e) if mine.person.is_some() => {
-                crate::warn(&e);
+                crate::warn(&e.message);
                 return Ok(());
             }
             Err(e) => return Err(e),
@@ -1909,6 +2026,24 @@ impl Ctx {
 
     fn people_list(&self, full: bool) -> Result<()> {
         let people = &self.config().people;
+        if crate::output::json() {
+            let me = Keys::new(&self.project).mine().person.map(|(n, _)| n);
+            let list: Vec<serde_json::Value> = people
+                .iter()
+                .map(|(name, person)| {
+                    serde_json::json!({
+                        "name": name,
+                        "key": person.key,
+                        "levels": person.levels,
+                        "invited": person.invited,
+                        "post_quantum": is_pq_public_key(&person.key),
+                        "you": me.as_deref() == Some(name.as_str()),
+                    })
+                })
+                .collect();
+            crate::output::print_data(serde_json::json!({ "people": list }));
+            return Ok(());
+        }
         if people.is_empty() {
             info(
                 "nobody is in [people]; someone runs keyko join and sends you the command it prints",
@@ -2423,9 +2558,9 @@ impl Git {
             let err = String::from_utf8_lossy(&out.stderr);
             let err = err.trim();
             Err(if err.is_empty() {
-                format!("git {} failed", args.join(" "))
+                format!("git {} failed", args.join(" ")).into()
             } else {
-                err.lines().last().unwrap_or(err).to_string()
+                err.lines().last().unwrap_or(err).to_string().into()
             })
         }
     }
@@ -2438,7 +2573,8 @@ impl Git {
     fn require_clean(&self) -> Result<()> {
         let status = self.run(&["status", "--porcelain", "--", &self.dir_arg()])?;
         if !status.trim().is_empty() {
-            return fail(
+            return fail_code(
+                "SECRETS_DIRTY",
                 "secrets/ has uncommitted changes, and this commits secrets/; commit or stash them first",
             );
         }
@@ -2457,14 +2593,14 @@ impl Git {
             .run(&["add", "-A", "--", &dir])
             .and_then(|_| self.run(&["commit", "-q", "-m", message, "--", &dir]));
         if let Err(e) = committed {
-            return Shared::CommitFailed(e);
+            return Shared::CommitFailed(e.message);
         }
         if !push {
             return Shared::Committed;
         }
         match self.run(&["push", "-q"]) {
             Ok(_) => Shared::Pushed,
-            Err(e) => Shared::PushFailed(e),
+            Err(e) => Shared::PushFailed(e.message),
         }
     }
 }
@@ -2567,7 +2703,7 @@ pub(crate) fn inspect_project(project: &Project, strict_pq: bool) -> Result<Vec<
         match config.recipients_for(&rel) {
             Err(message) => findings.push(CheckFinding {
                 severity: CheckSeverity::Error,
-                message,
+                message: message.to_string(),
                 remediation: None,
             }),
             Ok(want) => {
@@ -2681,7 +2817,7 @@ pub(crate) fn inspect_project(project: &Project, strict_pq: bool) -> Result<Vec<
     match config.is_generated_sops_yaml(&have) {
         Err(message) => findings.push(CheckFinding {
             severity: CheckSeverity::Error,
-            message,
+            message: message.to_string(),
             remediation: None,
         }),
         Ok(false) => findings.push(CheckFinding {

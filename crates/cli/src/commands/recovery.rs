@@ -94,10 +94,14 @@ fn read_recovery_code(prompt: &str) -> Result<Option<Zeroizing<String>>> {
     };
     match parse_code(&input) {
         Parsed::Code(code) => Ok(Some(code)),
-        Parsed::Typo => fail("that recovery code has a typo; check it and try again"),
-        Parsed::NotACode => fail(format!(
-            "that is not a recovery code (they look like {RECOVERY_PREFIX}XXXX-XXXX-...)"
-        )),
+        Parsed::Typo => fail_code(
+            "RECOVERY_CODE_INVALID",
+            "that recovery code has a typo; check it and try again",
+        ),
+        Parsed::NotACode => fail_code(
+            "RECOVERY_CODE_INVALID",
+            format!("that is not a recovery code (they look like {RECOVERY_PREFIX}XXXX-XXXX-...)"),
+        ),
     }
 }
 
@@ -118,10 +122,14 @@ fn key_file_text(person: &str, private: &[Zeroizing<String>]) -> Zeroizing<Strin
 /// its person in every project, so it must never pass through an agent's transcript.
 fn refuse_agent(what: &str) -> Result<()> {
     if crate::keys::is_agent() {
-        return fail(format!(
-            "agents cannot {what}: a recovery code must never pass through an agent; ask the user to run it: {}",
-            this_command()
-        ));
+        return Err(Error::new(
+            "AGENT_REFUSED",
+            format!(
+                "agents cannot {what}: a recovery code must never pass through an agent; ask the user to run it: {}",
+                this_command()
+            ),
+        )
+        .with_action(this_command()));
     }
     Ok(())
 }
@@ -141,11 +149,19 @@ pub(super) fn restore(project: &Project, input: &str, name: Option<&str>) -> Res
     refuse_agent("restore a key with a recovery code")?;
     let code = match parse_code(input) {
         Parsed::Code(code) => code,
-        Parsed::Typo => return fail("that recovery code has a typo; check it and try again"),
+        Parsed::Typo => {
+            return fail_code(
+                "RECOVERY_CODE_INVALID",
+                "that recovery code has a typo; check it and try again",
+            );
+        }
         Parsed::NotACode => {
-            return fail(format!(
-                "that is not a recovery code (they look like {RECOVERY_PREFIX}XXXX-XXXX-...)"
-            ));
+            return fail_code(
+                "RECOVERY_CODE_INVALID",
+                format!(
+                    "that is not a recovery code (they look like {RECOVERY_PREFIX}XXXX-XXXX-...)"
+                ),
+            );
         }
     };
     let path = match resolve_personal_key_source(false)? {
@@ -199,12 +215,17 @@ pub(super) fn restore(project: &Project, input: &str, name: Option<&str>) -> Res
         }
     }
     let Some((person, plain)) = opened else {
-        return fail(match name {
-            Some(name) => format!("that code does not open secrets/recovery/{name}.age"),
-            None => "that code opens no file in secrets/recovery/; check it, or git pull if you \
+        return fail_code(
+            "RECOVERY_NO_MATCH",
+            match name {
+                Some(name) => format!("that code does not open secrets/recovery/{name}.age"),
+                None => {
+                    "that code opens no file in secrets/recovery/; check it, or git pull if you \
                      set it up recently"
-                .to_string(),
-        });
+                        .to_string()
+                }
+            },
+        );
     };
 
     let Some(entry) = project.config.people.get(&person) else {
@@ -214,10 +235,13 @@ pub(super) fn restore(project: &Project, input: &str, name: Option<&str>) -> Res
     };
     let (private, public) = parse_key_pairs(&plain);
     if private.is_empty() || !public.contains(&entry.key) {
-        return fail(format!(
-            "secrets/recovery/{person}.age holds an old key of {person}; restore it on a machine \
+        return fail_code(
+            "RECOVERY_STALE",
+            format!(
+                "secrets/recovery/{person}.age holds an old key of {person}; restore it on a machine \
              with the current key (copy the key file there), then run keyko recovery rotate"
-        ));
+            ),
+        );
     }
     if let Some(parent) = path.parent().filter(|p| !p.exists()) {
         use std::os::unix::fs::PermissionsExt;
@@ -385,16 +409,23 @@ impl Ctx {
             .ok_or_else(|| "no recovery code given".to_string())?;
         let armored = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read {}: {e}", self.project.show(&path)))?;
-        let plain = decrypt_passphrase(&armored, &code)
-            .map_err(|_| format!("that code does not open {}", self.project.show(&path)))?;
+        let plain = decrypt_passphrase(&armored, &code).map_err(|_| {
+            Error::new(
+                "RECOVERY_NO_MATCH",
+                format!("that code does not open {}", self.project.show(&path)),
+            )
+        })?;
         let (_, public) = parse_key_pairs(&plain);
         let want = &self.config().people[&person].key;
         if !public.contains(want) {
-            return fail(format!(
-                "{} holds an old key of {person}; set it up again from a machine with the current key: \
+            return fail_code(
+                "RECOVERY_STALE",
+                format!(
+                    "{} holds an old key of {person}; set it up again from a machine with the current key: \
                  keyko recovery rotate",
-                self.project.show(&path)
-            ));
+                    self.project.show(&path)
+                ),
+            );
         }
         info(&format!(
             "the code opens {} and it holds {person}'s current key",
@@ -443,6 +474,29 @@ impl Ctx {
         let names = self.project.recovery_names();
         let me = Keys::new(&self.project).mine().person.map(|(p, _)| p);
         let git = Git::of(&self.project);
+        if crate::output::json() {
+            let files: Vec<serde_json::Value> = names
+                .iter()
+                .map(|name| {
+                    let you = me.as_deref() == Some(name.as_str());
+                    serde_json::json!({
+                        "name": name,
+                        "in_people": self.config().people.contains_key(name),
+                        "you": you,
+                        "push_state": git
+                            .as_ref()
+                            .filter(|_| you)
+                            .map(|g| g.pushed(&self.recovery_file(name)).0),
+                    })
+                })
+                .collect();
+            crate::output::print_data(serde_json::json!({
+                "you": me,
+                "you_have_one": me.as_ref().is_some_and(|m| names.contains(m)),
+                "files": files,
+            }));
+            return Ok(());
+        }
         if names.is_empty() {
             println!("Nobody has a recovery file in secrets/recovery/.");
         }
@@ -451,7 +505,7 @@ impl Ctx {
             if me.as_deref() == Some(name.as_str()) {
                 notes.push("you".to_string());
                 if let Some(git) = &git {
-                    notes.push(git.pushed(&self.recovery_file(name)).to_string());
+                    notes.push(git.pushed(&self.recovery_file(name)).1.to_string());
                 }
             }
             if !self.config().people.contains_key(name) {
@@ -490,11 +544,17 @@ impl Ctx {
     }
 }
 
+/// Whether a file is on the upstream branch as it is here; `(token for --json, text)`.
+const PUSHED: (&str, &str) = ("pushed", "pushed");
+const NOT_PUSHED: (&str, &str) = ("not_pushed", "not pushed yet");
+const NO_UPSTREAM: (&str, &str) = ("no_upstream", "no upstream branch; push it");
+const PUSH_UNKNOWN: (&str, &str) = ("unknown", "push state unknown");
+
 impl Git {
     /// Whether `file` is on the upstream branch as it is here, without fetching.
-    fn pushed(&self, file: &Path) -> &'static str {
+    fn pushed(&self, file: &Path) -> (&'static str, &'static str) {
         let Ok(rel) = file.strip_prefix(&self.root) else {
-            return "push state unknown";
+            return PUSH_UNKNOWN;
         };
         let local = self.run(&["hash-object", "--", &rel.to_string_lossy()]);
         let remote = self.run(&[
@@ -505,9 +565,9 @@ impl Git {
         ]);
         let upstream = self.run(&["rev-parse", "--verify", "-q", "@{u}"]);
         match (local, remote, upstream) {
-            (_, _, Err(_)) => "no upstream branch; push it",
-            (Ok(l), Ok(r), _) if l.trim() == r.trim() => "pushed",
-            _ => "not pushed yet",
+            (_, _, Err(_)) => NO_UPSTREAM,
+            (Ok(l), Ok(r), _) if l.trim() == r.trim() => PUSHED,
+            _ => NOT_PUSHED,
         }
     }
 }

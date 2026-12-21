@@ -43,7 +43,8 @@ impl Dokploy {
                 crate::http::error_text(&body)
             ));
         }
-        serde_json::from_str(&body).map_err(|e| format!("Dokploy sent an unexpected answer: {e}"))
+        serde_json::from_str(&body)
+            .map_err(|e| format!("Dokploy sent an unexpected answer: {e}").into())
     }
 
     fn post(&self, path: &str, body: &Value) -> Result<()> {

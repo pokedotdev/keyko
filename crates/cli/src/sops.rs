@@ -124,7 +124,7 @@ fn make_empty_home() -> Result<tempfile::TempDir> {
     }
     builder
         .tempdir()
-        .map_err(|e| format!("cannot create temporary directory: {e}"))
+        .map_err(|e| format!("cannot create temporary directory: {e}").into())
 }
 
 impl Sops {
@@ -248,7 +248,7 @@ impl Sops {
             Err(e) => {
                 let mut bad = e.into_bytes();
                 bad.zeroize();
-                Err("sops returned text that is not UTF-8".to_string())
+                Err("sops returned text that is not UTF-8".into())
             }
         }
     }
@@ -272,7 +272,7 @@ impl Sops {
 pub fn path_str(path: &Path) -> Result<String> {
     path.to_str()
         .map(str::to_string)
-        .ok_or_else(|| format!("{} is not UTF-8", path.display()))
+        .ok_or_else(|| format!("{} is not UTF-8", path.display()).into())
 }
 
 fn which(name: &str) -> Option<PathBuf> {

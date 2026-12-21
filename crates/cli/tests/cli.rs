@@ -1947,6 +1947,112 @@ fn recovery_files_follow_people_changes() {
     assert!(!repo.path("secrets/recovery/ghost.age").exists());
 }
 
+/// The one JSON object a `--json` run prints on stdout.
+fn json_of(r: &Run) -> Value {
+    serde_json::from_str(&r.stdout).unwrap_or_else(|e| panic!("{e}: {}\n{}", r.stdout, r.stderr))
+}
+
+#[test]
+fn json_output_and_error_codes_for_agents() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    let alice = key();
+    std::fs::write(repo.path("secrets/config.toml"), people_config(&alice)).unwrap();
+    let alice_file = key_file(&repo, "alice", &alice);
+    let mut as_alice = vec![
+        ("KEYKO_KEY_FILE", alice_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    as_alice.extend(GIT_ENV);
+    repo.set_as("dev", "A", "a", &as_alice);
+    repo.set_as("production/api", "P", "p", &as_alice);
+
+    // Success: {"version":1,"ok":true,"data":...}, with --json before or after the command.
+    let r = repo.run_env(&["--json", "whoami"], "", &as_alice);
+    assert!(r.ok(), "{}", r.stderr);
+    let v = json_of(&r);
+    assert_eq!(
+        (v["version"].clone(), v["ok"].clone()),
+        (json!(1), json!(true))
+    );
+    assert_eq!(v["data"]["person"], "alice");
+    assert_eq!(v["data"]["levels"], json!(["dev", "preview", "production"]));
+    assert_eq!(v["data"]["public_key"], alice.public.as_str());
+    assert_eq!(v["data"]["agent"], false);
+    let v = json_of(&repo.run_env(&["people", "--json"], "", &as_alice));
+    assert_eq!(v["data"]["people"][0]["name"], "alice");
+    assert_eq!(v["data"]["people"][0]["you"], true);
+    let v = json_of(&repo.run_env(&["recovery", "--json"], "", &as_alice));
+    assert_eq!(v["data"]["files"], json!([]));
+    assert_eq!(v["data"]["you"], "alice");
+    let r = repo.run_env(&["check", "--json"], "", &as_alice);
+    assert!(r.ok(), "{}", r.stderr);
+    assert!(json_of(&r)["data"]["findings"].is_array());
+
+    // check still reports its findings when it fails.
+    std::fs::write(repo.path("secrets/notes.txt"), "x").unwrap();
+    let r = repo.run_env(&["check", "--json"], "", &as_alice);
+    assert_eq!(r.status, 1);
+    let v = json_of(&r);
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], "CHECK_FAILED");
+    assert_eq!(v["data"]["findings"][0]["severity"], "error");
+    std::fs::remove_file(repo.path("secrets/notes.txt")).unwrap();
+
+    // Errors of run carry a stable code and the command that fixes them.
+    let mut agent = as_alice.clone();
+    agent.push(("CLAUDECODE", "1"));
+    let r = repo.run_env(
+        &["--json", "run", "production/api", "--", "true"],
+        "",
+        &agent,
+    );
+    assert_eq!(r.status, 1);
+    let v = json_of(&r);
+    assert_eq!(v["error"]["code"], "AGENT_REFUSED");
+    assert_eq!(v["error"]["action"], "keyko run production/api -- true");
+    let mut nobody = vec![("KEYKO_SERVER", "off")];
+    nobody.extend(GIT_ENV);
+    let v = json_of(&repo.run_env(&["--json", "run", "dev", "--", "true"], "", &nobody));
+    assert_eq!(v["error"]["code"], "NO_PERSONAL_KEY");
+    assert_eq!(v["error"]["action"], "keyko join");
+    let v = json_of(&repo.run_env(&["--json", "run", "nope", "--", "true"], "", &as_alice));
+    assert_eq!(v["error"]["code"], "TARGET_NOT_FOUND");
+    let bob = key_file(&repo, "bob", &key());
+    let mut as_bob = vec![("KEYKO_KEY_FILE", bob.as_str()), ("KEYKO_SERVER", "off")];
+    as_bob.extend(GIT_ENV);
+    let v = json_of(&repo.run_env(&["--json", "run", "dev", "--", "true"], "", &as_bob));
+    assert_eq!(v["error"]["code"], "NOT_IN_PEOPLE");
+    assert!(
+        v["error"]["action"]
+            .as_str()
+            .unwrap()
+            .starts_with("keyko people add ")
+    );
+
+    // A command --json does not cover, bad arguments, and no project.
+    let v = json_of(&repo.run_env(&["--json", "names", "dev"], "", &as_alice));
+    assert_eq!(v["error"]["code"], "JSON_UNSUPPORTED");
+    let r = repo.run_env(&["--json", "nonsense"], "", &as_alice);
+    assert_eq!(r.status, 2);
+    assert_eq!(json_of(&r)["error"]["code"], "USAGE");
+    std::fs::rename(repo.path("secrets/config.toml"), repo.path("config.bak")).unwrap();
+    let v = json_of(&repo.run_env(&["--json", "whoami"], "", &as_alice));
+    assert_eq!(v["error"]["code"], "NO_PROJECT");
+    assert_eq!(v["error"]["action"], "keyko init");
+    std::fs::rename(repo.path("config.bak"), repo.path("secrets/config.toml")).unwrap();
+
+    // Without --json, people still get text on stderr.
+    let r = repo.run_env(&["run", "dev", "--", "true"], "", &nobody);
+    assert!(
+        r.stdout.is_empty() && r.stderr.starts_with("keyko: "),
+        "{}",
+        r.all()
+    );
+}
+
 fn recovery_code(stdout: &str) -> String {
     stdout
         .split_whitespace()

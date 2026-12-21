@@ -250,7 +250,7 @@ pub fn run(cwd: &Path, opts: AuditOptions) -> Result<()> {
             findings.push(FindingReport {
                 severity: Severity::Error,
                 category: "sops",
-                message: e,
+                message: e.to_string(),
                 remediation: None,
             });
             None
@@ -275,7 +275,7 @@ pub fn run(cwd: &Path, opts: AuditOptions) -> Result<()> {
             findings.push(FindingReport {
                 severity: Severity::Error,
                 category: "user_config",
-                message: e,
+                message: e.to_string(),
                 remediation: None,
             });
             None
@@ -385,7 +385,7 @@ pub fn run(cwd: &Path, opts: AuditOptions) -> Result<()> {
                 Err(e) => findings.push(FindingReport {
                     severity: Severity::Error,
                     category: "project",
-                    message: e,
+                    message: e.to_string(),
                     remediation: None,
                 }),
             }
@@ -399,7 +399,7 @@ pub fn run(cwd: &Path, opts: AuditOptions) -> Result<()> {
         Err(e) => findings.push(FindingReport {
             severity: Severity::Error,
             category: "project",
-            message: e,
+            message: e.to_string(),
             remediation: None,
         }),
     }
@@ -543,7 +543,11 @@ pub fn run(cwd: &Path, opts: AuditOptions) -> Result<()> {
         print_human(&report);
     }
 
-    if ok { Ok(()) } else { fail(String::new()) }
+    if ok {
+        Ok(())
+    } else {
+        Err(crate::Error::reported())
+    }
 }
 
 fn classify_advisory(adv: &CachedAdvisory, ignored: bool) -> (Severity, FindingReport) {
@@ -615,7 +619,7 @@ fn fetch_or_load_remote(
         findings.push(FindingReport {
             severity: Severity::Error,
             category: "network",
-            message: e,
+            message: e.to_string(),
             remediation: None,
         });
         bad_url = true;
@@ -624,7 +628,7 @@ fn fetch_or_load_remote(
         findings.push(FindingReport {
             severity: Severity::Error,
             category: "network",
-            message: e,
+            message: e.to_string(),
             remediation: None,
         });
         bad_url = true;
@@ -679,7 +683,7 @@ fn fetch_or_load_remote(
             findings.push(FindingReport {
                 severity: Severity::Error,
                 category: "network",
-                message: e,
+                message: e.to_string(),
                 remediation: Some("check network connectivity or run keyko audit --offline".into()),
             });
             (Vec::new(), false)
@@ -996,7 +1000,7 @@ fn read_bounded_body(
         .with_config()
         .limit(MAX_AUDIT_BODY)
         .read_to_string()
-        .map_err(|e| format!("cannot read {label} response: {e}"))
+        .map_err(|e| format!("cannot read {label} response: {e}").into())
 }
 
 fn extract_fixed_versions(affected: &[OsvAffected], specs: &[&QuerySpec]) -> Vec<String> {

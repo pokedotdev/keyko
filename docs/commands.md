@@ -86,3 +86,47 @@ sops runs with an empty private config directory (`0700`), so it never picks up 
 ## Errors
 
 Every error ends with what to do next, usually as a command to run, for example `run: keyko join` or `ask a maintainer to run: keyko people add bob --levels production`.
+
+## JSON output (`--json`)
+
+`--json`, before or after the command, prints one JSON object on stdout for scripts and coding agents; messages for people stay on stderr. It covers `check` (without `--remote`), `whoami`, `people`, `recovery` (the status listing), `audit` (its own report, unchanged) and the errors of `run` (on success, `run` is the command's own output). Any other command with `--json` fails with `JSON_UNSUPPORTED`.
+
+```json
+{ "version": 1, "ok": true, "data": { "person": "alice", "levels": ["dev"] } }
+```
+
+```json
+{
+  "version": 1,
+  "ok": false,
+  "error": {
+    "code": "LEVEL_DENIED",
+    "message": "alice does not have level production of storefront; ask a maintainer to run: keyko people add alice --levels production",
+    "action": "keyko people add alice --levels production"
+  }
+}
+```
+
+`check` keeps its `data.findings` (`severity`, `message`, `remediation`) when it fails. `action`, when present, is the command that fixes the error, to run or hand to whoever can run it (it never includes `--json`). The exit code is `1` for errors and `2` for bad arguments. `version` changes only for incompatible changes, and codes are never renamed:
+
+| Code | Meaning |
+|---|---|
+| `USAGE` | Bad arguments. |
+| `JSON_UNSUPPORTED` | `--json` with a command it does not cover. |
+| `NO_PROJECT` | No `secrets/config.toml` here or above (`action`: `keyko init`). |
+| `CONFIG_INVALID` | `secrets/config.toml` does not parse or validate. |
+| `NO_PERSONAL_KEY` | No personal key on this machine (`action`: `keyko join`). |
+| `NOT_IN_PEOPLE` | Your key is not in `[people]` (`action`: the `people add` a maintainer runs). |
+| `LEVEL_DENIED` | You are in `[people]` without that level (`action`: the `people add` a maintainer runs). |
+| `AGENT_REFUSED` | Coding agents may not do this (`action`: the command to ask the user to run). |
+| `PASSPHRASE_REQUIRED` | The key file is locked and there is no terminal or `KEYKO_PASSPHRASE`. |
+| `TARGET_NOT_FOUND` | The file does not exist (`action`: the `keyko set` that creates it). |
+| `INVALID_TARGET` | Not a `.env` file under `secrets/`, or under the reserved `secrets/recovery/`. |
+| `DECRYPT_FAILED` | The file would not open with the keys at hand. |
+| `EXEC_FAILED` | `run` could not start the command. |
+| `CHECK_FAILED` | `check` found errors (see `data.findings`). |
+| `SECRETS_DIRTY` | A command that commits `secrets/` found uncommitted changes there. |
+| `RECOVERY_CODE_INVALID` | Not a recovery code, or one with a typo. |
+| `RECOVERY_NO_MATCH` | The recovery code opens no recovery file here. |
+| `RECOVERY_STALE` | The recovery file holds an old key of its person. |
+| `ERROR` | Anything without a more specific code yet. |
