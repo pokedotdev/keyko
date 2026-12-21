@@ -1,7 +1,8 @@
 # Proposal: portable personal key
 
-Status: accepted design. The groundwork shipped in 0.5.3 (`secrets/recovery/` reserved and accepted
-by `keyko check`); recovery codes themselves are not implemented yet.
+Status: implemented. The groundwork shipped in 0.5.3 (`secrets/recovery/` reserved and accepted
+by `keyko check`); recovery codes, restore in `keyko join`, the command source and the lifecycle
+cleanup shipped in 0.6.0 (#5–#8).
 
 ## Goal
 
