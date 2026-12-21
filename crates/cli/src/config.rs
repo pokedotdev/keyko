@@ -663,6 +663,34 @@ impl Project {
         self.dir.join(RECOVERY_DIR)
     }
 
+    /// `secrets/recovery/<person>.age`.
+    pub fn recovery_file(&self, person: &str) -> PathBuf {
+        self.recovery_dir().join(format!("{person}.age"))
+    }
+
+    /// The names that have a recovery file, sorted.
+    pub fn recovery_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.recovery_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|path| path.is_file() && self.is_recovery_file(path))
+            .filter_map(|path| path.file_stem()?.to_str().map(str::to_string))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// How someone without a personal key gets one here.
+    pub fn join_hint(&self) -> &'static str {
+        if self.recovery_names().is_empty() {
+            "keyko join"
+        } else {
+            "keyko join (it takes your recovery code, if you set one up)"
+        }
+    }
+
     /// A recovery file: `secrets/recovery/<person>.age`.
     fn is_recovery_file(&self, path: &Path) -> bool {
         path.parent() == Some(self.recovery_dir().as_path())

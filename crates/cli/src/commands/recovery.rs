@@ -126,6 +126,116 @@ fn refuse_agent(what: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `keyko join` got a recovery code (or a mistyped one) rather than an invite code.
+pub(super) fn is_recovery_code(input: &str) -> bool {
+    let upper = input.trim().to_ascii_uppercase();
+    upper.starts_with(RECOVERY_PREFIX)
+        || upper.starts_with("KEYKORECOVERY")
+        || parse_code(input) != Parsed::NotACode
+}
+
+/// `keyko join` with a recovery code: finds the recovery file it opens (`name`'s, else yours by
+/// git's user.name first, then the others), checks it holds that person's current key, and
+/// writes it as your personal key file. Nothing in the repository changes.
+pub(super) fn restore(project: &Project, input: &str, name: Option<&str>) -> Result<()> {
+    refuse_agent("restore a key with a recovery code")?;
+    let code = match parse_code(input) {
+        Parsed::Code(code) => code,
+        Parsed::Typo => return fail("that recovery code has a typo; check it and try again"),
+        Parsed::NotACode => {
+            return fail(format!(
+                "that is not a recovery code (they look like {RECOVERY_PREFIX}XXXX-XXXX-...)"
+            ));
+        }
+    };
+    let path = match resolve_personal_key_source(false)? {
+        PersonalKeySource::Command { .. } => {
+            return fail(format!(
+                "your key comes from key_cmd ({}); a recovery code restores a key file, so remove \
+                 key_cmd first, or keep using it",
+                crate::keys::user_config_file().display()
+            ));
+        }
+        PersonalKeySource::File(path) | PersonalKeySource::AgentFile(path) => path,
+    };
+    if path.exists() {
+        return fail(format!(
+            "{} exists and holds no key of anyone in [people] here; move it away, then run: keyko join",
+            path.display()
+        ));
+    }
+
+    let names = project.recovery_names();
+    let candidates: Vec<String> = match name {
+        Some(name) => {
+            if !names.iter().any(|n| n == name) {
+                return fail(format!(
+                    "{name} has no recovery file in secrets/recovery/; if it was set up recently, \
+                     git pull and try again"
+                ));
+            }
+            vec![name.to_string()]
+        }
+        None => {
+            let me = suggested_name();
+            let mut list: Vec<String> = names.iter().filter(|n| **n == me).cloned().collect();
+            list.extend(names.iter().filter(|n| **n != me).cloned());
+            list
+        }
+    };
+    if candidates.is_empty() {
+        return fail(
+            "secrets/recovery/ holds no recovery file; if you set one up recently, git pull and try again",
+        );
+    }
+    let mut opened = None;
+    for person in &candidates {
+        let file = project.recovery_file(person);
+        let armored = std::fs::read_to_string(&file)
+            .map_err(|e| format!("cannot read {}: {e}", project.show(&file)))?;
+        if let Ok(plain) = decrypt_passphrase(&armored, &code) {
+            opened = Some((person.clone(), plain));
+            break;
+        }
+    }
+    let Some((person, plain)) = opened else {
+        return fail(match name {
+            Some(name) => format!("that code does not open secrets/recovery/{name}.age"),
+            None => "that code opens no file in secrets/recovery/; check it, or git pull if you \
+                     set it up recently"
+                .to_string(),
+        });
+    };
+
+    let Some(entry) = project.config.people.get(&person) else {
+        return fail(format!(
+            "the code opens secrets/recovery/{person}.age, but {person} is not in [people]"
+        ));
+    };
+    let (private, public) = parse_key_pairs(&plain);
+    if private.is_empty() || !public.contains(&entry.key) {
+        return fail(format!(
+            "secrets/recovery/{person}.age holds an old key of {person}; restore it on a machine \
+             with the current key (copy the key file there), then run keyko recovery rotate"
+        ));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.exists()) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).ok();
+    }
+    write_private_new(&path, &plain)?;
+    info(&format!("restored your key to {}", path.display()));
+    println!(
+        "You are {person} in {}, with levels {}. Check with: keyko whoami
+         To protect the key with a passphrase on this machine: keyko keygen --lock",
+        project.config.project,
+        entry.levels.join(", ")
+    );
+    Ok(())
+}
+
 impl Ctx {
     pub(super) fn recovery(&self, cmd: Option<RecoveryCmd>) -> Result<()> {
         match cmd {
@@ -138,24 +248,7 @@ impl Ctx {
     }
 
     fn recovery_file(&self, person: &str) -> PathBuf {
-        self.project.recovery_dir().join(format!("{person}.age"))
-    }
-
-    /// The names that have a recovery file, sorted.
-    fn recovery_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(self.project.recovery_dir())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let path = e.path();
-                (path.is_file() && path.extension().is_some_and(|x| x == "age"))
-                    .then(|| path.file_stem()?.to_str().map(str::to_string))
-                    .flatten()
-            })
-            .collect();
-        names.sort();
-        names
+        self.project.recovery_file(person)
     }
 
     /// The person in [people] this machine's personal key belongs to, or a fallback name.
@@ -343,7 +436,7 @@ impl Ctx {
     }
 
     fn recovery_status(&self) -> Result<()> {
-        let names = self.recovery_names();
+        let names = self.project.recovery_names();
         let me = Keys::new(&self.project).mine().person.map(|(p, _)| p);
         let git = Git::of(&self.project);
         if names.is_empty() {
@@ -428,6 +521,10 @@ mod tests {
         assert_eq!(parse_code(&format!("{typo}{wrong}")), Parsed::Typo);
         assert_eq!(parse_code(&format!("{typo}{check}")), Parsed::Code(good));
 
+        assert!(is_recovery_code(&code.to_lowercase()));
+        assert!(is_recovery_code(&format!("{typo}{wrong}")));
+        assert!(is_recovery_code("keyko-recovery-oops"));
+        assert!(!is_recovery_code("KEYKO-INVITE-ABC"));
         assert_eq!(parse_code("KEYKO-INVITE-ABC"), Parsed::NotACode);
         assert_eq!(parse_code("KEYKO-RECOVERY-1234"), Parsed::NotACode);
         assert_eq!(parse_code(""), Parsed::NotACode);
