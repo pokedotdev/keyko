@@ -80,6 +80,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<PeopleCmd>,
     },
+    /// Your personal key, encrypted with a recovery code in secrets/recovery/, so a new machine
+    /// gets it back without another machine or a teammate. Without a subcommand: who has one.
+    Recovery {
+        #[command(subcommand)]
+        cmd: Option<RecoveryCmd>,
+    },
     /// Run a command with a file's secrets in its environment, and nowhere else.
     Run {
         target: String,
@@ -253,6 +259,35 @@ enum PeopleCmd {
         /// Only take these levels, comma-separated.
         #[arg(long, alias = "level", value_delimiter = ',')]
         levels: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RecoveryCmd {
+    /// Encrypt your key with a new recovery code (or one from another project) into
+    /// secrets/recovery/<you>.age; commits and pushes secrets/.
+    Setup {
+        /// Commit the change to secrets/ but do not push it.
+        #[arg(long)]
+        no_push: bool,
+    },
+    /// Check a recovery code against a recovery file and its person's key; changes nothing.
+    Verify {
+        /// Whose recovery file (default: yours).
+        name: Option<String>,
+    },
+    /// Replace your recovery file with one for a new code; commits and pushes secrets/.
+    Rotate {
+        /// Commit the change to secrets/ but do not push it.
+        #[arg(long)]
+        no_push: bool,
+    },
+    /// Delete a recovery file (default: yours); commits and pushes secrets/.
+    Remove {
+        name: Option<String>,
+        /// Commit the change to secrets/ but do not push it.
+        #[arg(long)]
+        no_push: bool,
     },
 }
 
