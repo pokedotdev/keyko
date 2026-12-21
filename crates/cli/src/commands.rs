@@ -833,6 +833,12 @@ impl Ctx {
         if !inside || file.extension().is_none_or(|e| e != "env") {
             return fail(format!("{arg} is not a .env file under secrets/"));
         }
+        if file.starts_with(self.project.recovery_dir()) {
+            return fail(format!(
+                "{arg} is under secrets/{}/, which keyko reserves for recovery files",
+                crate::config::RECOVERY_DIR
+            ));
+        }
         Ok(file)
     }
 
@@ -2633,6 +2639,7 @@ pub(crate) fn inspect_project(project: &Project, strict_pq: bool) -> Result<Vec<
             .flatten()
             .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
             .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name != crate::config::RECOVERY_DIR)
             .collect();
         dirs.sort();
         for env in dirs {

@@ -53,7 +53,7 @@ level = "preview"
 machines = ["pages-preview"]
 
 # Branch globs to environments; the first match wins. Every directory under secrets/ must be
-# one of these environments.
+# one of these environments, except secrets/recovery/ (reserved, see below).
 [[branches]]
 branch = "main"
 env = "production"
@@ -68,6 +68,8 @@ env = "preview"
 ```
 
 `project` is required, and so is `[levels]` or `[people]` (or both). A project without a key server leaves out `server` and `[levels]`; one without per-person keys leaves out `[people]`.
+
+`secrets/recovery/` is reserved for recovery files (`<person>.age`): it cannot be an environment or hold `.env` files, and `keyko check` accepts the `.age` files directly inside it.
 
 New keys use hybrid post-quantum `age` (`ML-KEM-768 + X25519`, `age1pq1...`). Legacy X25519 keys (`age1...`) remain accepted for backwards compatibility unless `require_pq = true` is set (which `keyko init` sets by default when your personal key is post-quantum). See [Migrating](migrating.md#to-post-quantum-keys).
 

@@ -14,6 +14,8 @@ use crate::{Result, fail};
 
 pub const CONFIG_FILE: &str = "config.toml";
 pub const SOPS_FILE: &str = ".sops.yaml";
+/// Directory under secrets/ reserved for recovery files (`<person>.age`), never an environment.
+pub const RECOVERY_DIR: &str = "recovery";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -294,6 +296,22 @@ impl Config {
                     )));
                 }
             }
+        }
+        if let Some(rule) = self.branches.iter().find(|b| b.env == RECOVERY_DIR) {
+            return fail(at(format!(
+                "branch {} uses environment {RECOVERY_DIR}, a name keyko reserves for secrets/{RECOVERY_DIR}/; rename the environment",
+                rule.branch
+            )));
+        }
+        if let Some(rule) = self
+            .files
+            .iter()
+            .find(|r| r.path.starts_with(&format!("{RECOVERY_DIR}/")))
+        {
+            return fail(at(format!(
+                "{} is under secrets/{RECOVERY_DIR}/, which keyko reserves for recovery files",
+                rule.path
+            )));
         }
         if !self.auto.contains("{env}") || !self.auto.ends_with(".env") {
             return fail(at("auto must contain {env} and end with .env".into()));
@@ -640,11 +658,23 @@ impl Project {
             .join("/")
     }
 
-    /// Every .env file under secrets/, sorted.
+    /// `secrets/recovery/`, where recovery files live.
+    pub fn recovery_dir(&self) -> PathBuf {
+        self.dir.join(RECOVERY_DIR)
+    }
+
+    /// A recovery file: `secrets/recovery/<person>.age`.
+    fn is_recovery_file(&self, path: &Path) -> bool {
+        path.parent() == Some(self.recovery_dir().as_path())
+            && path.extension().is_some_and(|e| e == "age")
+    }
+
+    /// Every .env file under secrets/ (outside secrets/recovery/), sorted.
     pub fn all_files(&self) -> Vec<PathBuf> {
+        let recovery = self.recovery_dir();
         let mut out = Vec::new();
         walk(&self.dir, &mut |path| {
-            if path.extension().is_some_and(|e| e == "env") {
+            if path.extension().is_some_and(|e| e == "env") && !path.starts_with(&recovery) {
                 out.push(path.to_path_buf());
             }
         });
@@ -652,12 +682,16 @@ impl Project {
         out
     }
 
-    /// Every file under secrets/ that is neither a .env file nor keyko's own.
+    /// Every file under secrets/ that is neither one of `all_files` nor keyko's own.
     pub fn stray_files(&self) -> Vec<PathBuf> {
+        let recovery = self.recovery_dir();
         let mut out = Vec::new();
         walk(&self.dir, &mut |path| {
-            let own = path == self.config_path() || path == self.sops_path();
-            if !own && path.extension().is_none_or(|e| e != "env") {
+            let own = path == self.config_path()
+                || path == self.sops_path()
+                || self.is_recovery_file(path);
+            let env = path.extension().is_some_and(|e| e == "env") && !path.starts_with(&recovery);
+            if !own && !env {
                 out.push(path.to_path_buf());
             }
         });
@@ -794,6 +828,53 @@ env = "preview"
         for text in bad {
             assert!(Config::parse(&text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn reserves_the_recovery_directory() {
+        let k = keys();
+        let base = format!("project = \"a\"\n[levels]\ndev = \"{}\"\n", k[0]);
+        let env = format!("{base}[[branches]]\nbranch = \"*\"\nenv = \"recovery\"");
+        let err = Config::parse(&env).unwrap_err();
+        assert!(err.contains("environment recovery"), "{err}");
+        let rule = format!("{base}[[files]]\npath = \"recovery/*\"\nlevel = \"dev\"");
+        let err = Config::parse(&rule).unwrap_err();
+        assert!(err.contains("reserves for recovery files"), "{err}");
+        // A catch-all rule may still match the name; only literal recovery/ paths are refused.
+        Config::parse(&format!("{base}[[files]]\npath = \"*\"\nlevel = \"dev\"")).unwrap();
+
+        let root = std::env::temp_dir().join(format!("keyko-recovery-{}", std::process::id()));
+        let dir = root.join("secrets");
+        std::fs::create_dir_all(dir.join("recovery/nested")).unwrap();
+        std::fs::create_dir_all(dir.join("production")).unwrap();
+        for file in [
+            "config.toml",
+            "dev.env",
+            "production/api.env",
+            "recovery/alice.age",
+            "recovery/notes.txt",
+            "recovery/leak.env",
+            "recovery/nested/bob.age",
+        ] {
+            std::fs::write(dir.join(file), "x").unwrap();
+        }
+        let project = Project {
+            root: root.clone(),
+            dir: dir.clone(),
+            config: Config::parse(&base).unwrap(),
+        };
+        let rel =
+            |files: Vec<PathBuf>| -> Vec<String> { files.iter().map(|f| project.rel(f)).collect() };
+        assert_eq!(rel(project.all_files()), ["dev.env", "production/api.env"]);
+        assert_eq!(
+            rel(project.stray_files()),
+            [
+                "recovery/leak.env",
+                "recovery/nested/bob.age",
+                "recovery/notes.txt"
+            ]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
