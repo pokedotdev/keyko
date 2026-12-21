@@ -166,6 +166,54 @@ impl Sops {
         })
     }
 
+    /// Which sops `locate` would use, without downloading: `Ok((bin, where))`, or `Err` with
+    /// what happens instead. For `keyko doctor`.
+    pub fn probe(root: &Path) -> std::result::Result<(PathBuf, String), String> {
+        let show = |v: Option<(u32, u32, u32)>| match v {
+            Some((a, b, c)) => format!("{a}.{b}.{c}"),
+            None => "of unknown version".into(),
+        };
+        let min = format!("{}.{}", MIN_SOPS_VERSION.0, MIN_SOPS_VERSION.1);
+        if let Some(bin) = std::env::var_os("KEYKO_SOPS").filter(|v| !v.is_empty()) {
+            let bin = PathBuf::from(bin);
+            let version = sops_version(&bin);
+            if version.is_some_and(|v| v < MIN_SOPS_VERSION) {
+                return Err(format!(
+                    "KEYKO_SOPS={} is sops {}, older than {min} (needed for post-quantum age keys)",
+                    bin.display(),
+                    show(version)
+                ));
+            }
+            return Ok((bin, format!("sops {} from KEYKO_SOPS", show(version))));
+        }
+        let mut older = None;
+        if let Some(bin) = which("sops") {
+            let version = sops_version(&bin);
+            if version.is_some_and(|v| v >= MIN_SOPS_VERSION) {
+                return Ok((bin, format!("sops {} on PATH", show(version))));
+            }
+            older = Some(format!(
+                "{} is sops {}, older than {min}; ",
+                bin.display(),
+                show(version)
+            ));
+        }
+        let cached = root.join(".cache").join(format!("sops-{SOPS_VERSION}"));
+        if pinned_sum().is_ok_and(|sum| verify_cached_bin(&cached, sum).unwrap_or(false)) {
+            return Ok((
+                cached,
+                format!(
+                    "{}sops {SOPS_VERSION} cached by keyko",
+                    older.unwrap_or_default()
+                ),
+            ));
+        }
+        Err(format!(
+            "{}keyko downloads sops {SOPS_VERSION} the first time it needs it",
+            older.unwrap_or_else(|| "sops is not installed; ".into())
+        ))
+    }
+
     fn command(&self, key: &KeyEnv) -> Command {
         let mut cmd = Command::new(&self.bin);
         cmd.arg("--config")

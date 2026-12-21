@@ -22,6 +22,7 @@ use crate::keys::{
 use crate::sops::{Sops, path_str};
 use crate::{Cmd, Error, PairCmd, PeopleCmd, RecoveryCmd, Result, dotenv, fail, fail_code, info};
 
+mod doctor;
 mod key_cmd;
 mod recovery;
 
@@ -38,6 +39,7 @@ fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::Recovery { cmd: None }
             | Cmd::Audit { .. }
             | Cmd::Run { .. }
+            | Cmd::Doctor
     )
 }
 
@@ -45,13 +47,14 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
     if crate::output::json() && !json_supported(&cmd) {
         return fail_code(
             "JSON_UNSUPPORTED",
-            "--json works with check (without --remote), whoami, people, recovery, audit and run",
+            "--json works with check (without --remote), doctor, whoami, people, recovery, audit and run",
         );
     }
     let cwd = std::env::current_dir().map_err(|e| format!("no current directory: {e}"))?;
     let cwd = cwd.canonicalize().unwrap_or(cwd);
     let cmd = match cmd {
         Cmd::Init { name, project } => return init(&cwd, name, project),
+        Cmd::Doctor => return doctor::doctor(&cwd),
         Cmd::Join {
             name,
             no_push,
@@ -90,7 +93,8 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
         | Cmd::Keygen { upgrade: true, .. }
         | Cmd::Keygen { lock: true, .. }
         | Cmd::Keygen { unlock: true, .. }
-        | Cmd::Audit { .. } => {
+        | Cmd::Audit { .. }
+        | Cmd::Doctor => {
             unreachable!("handled above")
         }
         Cmd::People { full, cmd } => ctx.people(cmd.unwrap_or(PeopleCmd::List { full }), full),

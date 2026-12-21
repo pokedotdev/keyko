@@ -2053,6 +2053,147 @@ fn json_output_and_error_codes_for_agents() {
     );
 }
 
+/// The `doctor --json` items of a section, as `(status, message, action)`.
+fn doctor_items(v: &Value, section: &str) -> Vec<(String, String, Option<String>)> {
+    v["data"]["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == section)
+        .unwrap_or_else(|| panic!("no section {section} in {v}"))["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["status"].as_str().unwrap().to_string(),
+                i["message"].as_str().unwrap().to_string(),
+                i["action"].as_str().map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn doctor_explains_what_keyko_sees_without_touching_keys() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    let alice = key();
+    std::fs::write(repo.path("secrets/config.toml"), people_config(&alice)).unwrap();
+    let alice_file = key_file(&repo, "alice", &alice);
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&alice_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut as_alice = vec![
+        ("KEYKO_KEY_FILE", alice_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    as_alice.extend(GIT_ENV);
+    repo.set_as("dev", "A", "a", &as_alice);
+    let bob = key();
+    let r = repo.run_env(&["people", "add", "bob", &bob.public], "", &as_alice);
+    assert!(r.ok(), "{}", r.stderr);
+
+    // Alice: her key, her levels, no problems.
+    let r = repo.run_env(&["doctor"], "", &as_alice);
+    assert!(r.ok(), "{}", r.stderr);
+    assert!(
+        r.stdout.contains("you are alice in [people]"),
+        "{}",
+        r.stdout
+    );
+    assert!(r.stdout.contains("Nothing to fix."), "{}", r.stdout);
+    let v = json_of(&repo.run_env(&["doctor", "--json"], "", &as_alice));
+    assert_eq!(v["data"]["summary"]["errors"], 0);
+    assert!(doctor_items(&v, "Access").contains(&(
+        "ok".into(),
+        "production: your key".into(),
+        None
+    )));
+    let recovery = doctor_items(&v, "Recovery");
+    assert_eq!(recovery[0].2.as_deref(), Some("keyko recovery setup"));
+
+    // Bob under an agent: the level he lacks comes with the command that gives it.
+    let bob_file = key_file(&repo, "bob", &bob);
+    let mut as_bob = vec![
+        ("KEYKO_KEY_FILE", bob_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+        ("CLAUDECODE", "1"),
+    ];
+    as_bob.extend(GIT_ENV);
+    let v = json_of(&repo.run_env(&["doctor", "--json"], "", &as_bob));
+    let access = doctor_items(&v, "Access");
+    assert!(
+        access.contains(&(
+            "info".into(),
+            "production: not given to bob".into(),
+            Some("keyko people add bob --levels production".into())
+        )),
+        "{access:?}"
+    );
+    assert!(doctor_items(&v, "Agent mode")[0].1.contains("CLAUDECODE"));
+
+    // No key: points to join. A problem check finds shows up with its count.
+    std::fs::write(repo.path("secrets/notes.txt"), "x").unwrap();
+    let mut nobody = vec![
+        ("KEYKO_KEY_FILE", "/nonexistent/key.txt"),
+        ("KEYKO_SERVER", "off"),
+    ];
+    nobody.extend(GIT_ENV);
+    let v = json_of(&repo.run_env(&["doctor", "--json"], "", &nobody));
+    assert_eq!(
+        doctor_items(&v, "Your key")[0].2.as_deref(),
+        Some("keyko join")
+    );
+    assert_eq!(v["data"]["summary"]["errors"], 1);
+    std::fs::remove_file(repo.path("secrets/notes.txt")).unwrap();
+
+    // Read-only: key_cmd never runs, and a locked key without .pub is not unlocked.
+    let marker = repo._tmp.path().join("key_cmd-ran");
+    let cmd = format!("touch {} && cat {alice_file}", marker.display());
+    let mut with_cmd = vec![
+        ("KEYKO_KEY_FILE", ""),
+        ("KEYKO_KEY_CMD", cmd.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    with_cmd.extend(GIT_ENV);
+    let v = json_of(&repo.run_env(&["doctor", "--json"], "", &with_cmd));
+    assert!(!marker.exists());
+    assert_eq!(
+        doctor_items(&v, "Your key")[0].2.as_deref(),
+        Some("keyko whoami")
+    );
+    let locked = repo._tmp.path().join("locked.txt");
+    std::fs::write(
+        &locked,
+        keyko_core::encrypt_passphrase(&format!("{}\n", alice.private), "pw").unwrap(),
+    )
+    .unwrap();
+    let mut as_locked = vec![
+        ("KEYKO_KEY_FILE", locked.to_str().unwrap()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    as_locked.extend(GIT_ENV);
+    let r = repo.run_env(&["doctor", "--json"], "", &as_locked);
+    assert!(r.ok(), "{}", r.stderr);
+    let items = doctor_items(&json_of(&r), "Your key");
+    assert!(
+        items.iter().any(|i| i.1.contains("passphrase-locked")),
+        "{items:?}"
+    );
+
+    // Outside a project it still reports the tools and your key.
+    std::fs::rename(repo.path("secrets/config.toml"), repo.path("config.bak")).unwrap();
+    let v = json_of(&repo.run_env(&["doctor", "--json"], "", &as_alice));
+    assert_eq!(
+        doctor_items(&v, "Project")[0].2.as_deref(),
+        Some("keyko init")
+    );
+    assert!(doctor_items(&v, "Your key")[0].0 == "ok");
+    std::fs::rename(repo.path("config.bak"), repo.path("secrets/config.toml")).unwrap();
+}
+
 fn recovery_code(stdout: &str) -> String {
     stdout
         .split_whitespace()

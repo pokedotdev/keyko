@@ -121,8 +121,8 @@ pub fn info(message: &str) {
 #[command(version, about, long_about)]
 struct Cli {
     /// Machine-readable output on stdout: `{"version":1,"ok":...,"data":...}` or, on failure,
-    /// `"error":{"code","message","action"}`. For check, whoami, people, recovery, audit, and
-    /// the errors of run.
+    /// `"error":{"code","message","action"}`. For check, doctor, whoami, people, recovery, audit,
+    /// and the errors of run.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -284,6 +284,10 @@ enum Cmd {
     },
     /// Who you are in [people], and who the key server sees you as and which levels it gives you.
     Whoami,
+    /// What keyko sees here and what to do about each problem: tools, project, your key, access
+    /// per level, agent mode, recovery and `check`. Read-only and offline: it never contacts the
+    /// key server, unlocks a key file or runs key_cmd.
+    Doctor,
     /// Install a git pre-commit hook that runs `keyko check` when `secrets/` changes.
     InstallHook {
         /// Replace an existing pre-commit hook that was not created by keyko.
