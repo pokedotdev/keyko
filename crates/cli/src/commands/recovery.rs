@@ -552,7 +552,7 @@ const PUSH_UNKNOWN: (&str, &str) = ("unknown", "push state unknown");
 
 impl Git {
     /// Whether `file` is on the upstream branch as it is here, without fetching.
-    fn pushed(&self, file: &Path) -> (&'static str, &'static str) {
+    pub(super) fn pushed(&self, file: &Path) -> (&'static str, &'static str) {
         let Ok(rel) = file.strip_prefix(&self.root) else {
             return PUSH_UNKNOWN;
         };

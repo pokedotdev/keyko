@@ -9,7 +9,7 @@ Projects with `secrets/config.toml` keep their secrets in git, encrypted with SO
 
 Every keyko error ends with the command that fixes it. When that command is for the user ("ask the user to run it", "ask a maintainer to run"), give it to them verbatim instead of looking for another way.
 
-Prefer `--json` where it applies (`whoami`, `people`, `check`, `recovery`, and the errors of `run`): stdout is one object, `{"ok":true,"data":...}` or `{"ok":false,"error":{"code","message","action"}}`. Decide on `error.code` (for example `AGENT_REFUSED`, `LEVEL_DENIED`, `NO_PERSONAL_KEY`, `TARGET_NOT_FOUND`) rather than on the message, and hand `error.action` to the user verbatim when the code says the step is theirs.
+Prefer `--json` where it applies (`doctor`, `whoami`, `people`, `check`, `recovery`, and the errors of `run`): stdout is one object, `{"ok":true,"data":...}` or `{"ok":false,"error":{"code","message","action"}}`. Decide on `error.code` (for example `AGENT_REFUSED`, `LEVEL_DENIED`, `NO_PERSONAL_KEY`, `TARGET_NOT_FOUND`) rather than on the message, and hand `error.action` to the user verbatim when the code says the step is theirs.
 
 ## Rules
 
@@ -26,6 +26,7 @@ keyko names dev              # key names in secrets/dev.env (no key needed, noth
 keyko names production/api   # works for any level: names are plaintext
 keyko whoami                 # who the user is in [people], and what the key server gives them
 keyko people                 # who opens which levels with their own key
+keyko doctor                 # when something fails: what keyko sees here, and the command that fixes each problem
 ```
 
 A target is `dev`, `<env>/<file>` (`production/api` means `secrets/production/api.env`), `auto` (the build file of the current branch's environment), or a path under `secrets/`. `secrets/config.toml` says which level each file belongs to (`[[files]]`, first match wins) and which environment each branch deploys to (`[[branches]]`).

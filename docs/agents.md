@@ -69,7 +69,7 @@ Personal key management (`keygen --upgrade`, `--lock`, `--unlock`, `--passphrase
 
 ## Structured output
 
-Agents should pass `--json` (see [JSON output](commands.md#json-output---json)): `whoami --json` says who they are and what they may open, and a failing `run --json` returns a stable `error.code` (`AGENT_REFUSED`, `LEVEL_DENIED`, `NO_PERSONAL_KEY`, ...) with an `action`, the exact command to hand to the user, instead of text to interpret.
+Agents should pass `--json` (see [JSON output](commands.md#json-output---json)): `whoami --json` says who they are and what they may open, and a failing `run --json` returns a stable `error.code` (`AGENT_REFUSED`, `LEVEL_DENIED`, `NO_PERSONAL_KEY`, ...) with an `action`, the exact command to hand to the user, instead of text to interpret. When something does not work, `doctor --json` lists what keyko sees (key, levels, agent mode) and the command that fixes each problem.
 
 ## The agent skill
 
