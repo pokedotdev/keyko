@@ -64,6 +64,8 @@ Recovery code (hidden): ****
 - A pasted code is recognized by its prefix (`KEYKO-RECOVERY-` / `KEYKO-INVITE-`), so choosing the
   wrong option does not matter.
 - Without a terminal, `join` keeps today's behavior: it reads a code from stdin.
+- Until the command source exists (PR 3), both options are codes, so `join` shows a single hidden
+  prompt ("Recovery or invite code") instead of the menu; the menu arrives with PR 3.
 - The personal key is the same for every project, so restoring it in one repository restores access
   to all of them.
 

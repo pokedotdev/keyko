@@ -64,9 +64,12 @@ enum Cmd {
         project: Option<String>,
     },
     /// Join a project: with an invite code from `people invite`, take the place it holds for
-    /// you and push it; without one, create your key and print the command that adds you.
+    /// you and push it; with a recovery code from `recovery setup`, get your key back on a new
+    /// machine (nothing is committed); without either, create your key and print the command
+    /// that adds you.
     Join {
-        /// Your name in [people] (default: from git's user.name). An invite already names you.
+        /// Your name in [people] (default: from git's user.name). An invite already names you,
+        /// and a recovery code finds you.
         name: Option<String>,
         /// With an invite code: commit the change to secrets/ but do not push it.
         #[arg(long)]

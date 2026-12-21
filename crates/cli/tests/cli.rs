@@ -1778,7 +1778,7 @@ fn recovery_code(stdout: &str) -> String {
 }
 
 #[test]
-fn recovery_codes_hold_your_key_in_secrets_recovery() {
+fn recovery_codes_hold_your_key_and_join_restores_it() {
     if !has_sops() {
         return;
     }
@@ -1900,6 +1900,88 @@ fn recovery_codes_hold_your_key_in_secrets_recovery() {
             "secrets: add recovery file of alice",
         ]
     );
+
+    // A new machine: no key yet, and the error points to the recovery code.
+    let new_file = repo._tmp.path().join("new-machine/keyko/key.txt");
+    let mut as_new = vec![
+        ("KEYKO_KEY_FILE", new_file.to_str().unwrap()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    as_new.extend(GIT_ENV);
+    let r = repo.run_env(&["run", "dev", "--", "true"], "", &as_new);
+    assert!(
+        !r.ok() && r.stderr.contains("recovery code"),
+        "{}",
+        r.stderr
+    );
+
+    // join refuses under an agent, with a typo, with a code that opens nothing, with key_cmd.
+    let mut agent_new = as_new.clone();
+    agent_new.push(("CLAUDECODE", "1"));
+    let r = repo.run_env(&["join"], &code, &agent_new);
+    assert!(
+        !r.ok() && r.stderr.contains("never pass through an agent"),
+        "{}",
+        r.stderr
+    );
+    let r = repo.run_env(&["join"], &typo, &as_new);
+    assert!(!r.ok() && r.stderr.contains("typo"), "{}", r.stderr);
+    let r = repo.run_env(&["join"], &rotated, &as_new);
+    assert!(
+        !r.ok() && r.stderr.contains("opens no file"),
+        "{}",
+        r.stderr
+    );
+    let r = repo.run_env(&["join", "bob"], &code, &as_new);
+    assert!(
+        !r.ok() && r.stderr.contains("bob has no recovery file"),
+        "{}",
+        r.stderr
+    );
+    let mut with_cmd = vec![
+        ("KEYKO_KEY_FILE", ""),
+        ("KEYKO_KEY_CMD", "false"),
+        ("KEYKO_SERVER", "off"),
+    ];
+    with_cmd.extend(GIT_ENV);
+    let r = repo.run_env(&["join"], &code, &with_cmd);
+    assert!(!r.ok() && r.stderr.contains("key_cmd"), "{}", r.stderr);
+    let other_file = key_file(&repo, "other", &key());
+    let mut as_other = vec![
+        ("KEYKO_KEY_FILE", other_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    as_other.extend(GIT_ENV);
+    let r = repo.run_env(&["join"], &code, &as_other);
+    assert!(!r.ok() && r.stderr.contains("move it away"), "{}", r.stderr);
+    assert!(!new_file.exists());
+
+    // The code restores the key file (0600), with nothing to commit, and it opens alice's files.
+    let r = repo.run_env(&["join"], &code.to_lowercase(), &as_new);
+    assert!(r.ok(), "{}", r.stderr);
+    assert!(r.stdout.contains("You are alice"), "{}", r.stdout);
+    assert!(
+        std::fs::read_to_string(&new_file)
+            .unwrap()
+            .contains(&alice.private)
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&new_file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert_eq!(
+        git_out(&repo.root, &["status", "--porcelain", "--", "secrets"]),
+        ""
+    );
+    let r = repo.run_env(
+        &["run", "dev", "--", "sh", "-c", "test \"$A\" = a"],
+        "",
+        &as_new,
+    );
+    assert!(r.ok(), "{}", r.stderr);
+    let r = repo.run_env(&["join"], "", &as_new);
+    assert!(r.stdout.contains("You are alice"), "{}", r.stdout);
 
     // A file for a replaced key is stale.
     let config = repo

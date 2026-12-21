@@ -578,8 +578,9 @@ fn default_level(config: &Config) -> String {
     }
 }
 
-/// `keyko join`: with an invite code, your key in the place the invite holds for you; else
-/// your key, and the command that adds you.
+/// `keyko join`: with a recovery code, your key back from secrets/recovery/; with an invite
+/// code, your key in the place the invite holds for you; else your key, and the command that
+/// adds you.
 fn join(cwd: &Path, name: Option<String>, no_push: bool) -> Result<()> {
     let project = Project::find(cwd).ok();
     if let Some(p) = &project
@@ -592,10 +593,18 @@ fn join(cwd: &Path, name: Option<String>, no_push: bool) -> Result<()> {
         );
         return Ok(());
     }
-    if let Some(p) = project.clone()
-        && let Some(code) = read_invite_code()?
-    {
-        return accept_invite(p, &code, no_push);
+    if let Some(p) = project.clone() {
+        let prompt = if p.recovery_names().is_empty() {
+            "Invite code (hidden; press Enter if you have none): "
+        } else {
+            "Recovery or invite code (hidden; press Enter if you have none): "
+        };
+        if let Some(code) = read_code(prompt)? {
+            if recovery::is_recovery_code(&code) {
+                return recovery::restore(&p, &code, name.as_deref());
+            }
+            return accept_invite(p, &code, no_push);
+        }
     }
     let name = person_name(name)?;
     let (file, _) = ensure_personal_key()?;
@@ -619,11 +628,6 @@ fn join(cwd: &Path, name: Option<String>, no_push: bool) -> Result<()> {
         ),
     }
     Ok(())
-}
-
-/// An invite code: asked for (hidden) on a terminal, else read from stdin. None when empty.
-fn read_invite_code() -> Result<Option<zeroize::Zeroizing<String>>> {
-    read_code("Invite code (hidden; press Enter if you have none): ")
 }
 
 /// A code: asked for (hidden) on a terminal, else read from stdin. None when empty.
@@ -1758,8 +1762,9 @@ impl Ctx {
         let Some(_) = keys.server() else {
             if mine.public().is_none() {
                 return fail(format!(
-                    "you have no key at {} and this project has no key server; run: keyko join",
-                    personal_key_label(keys.agent)
+                    "you have no key at {} and this project has no key server; run: {}",
+                    personal_key_label(keys.agent),
+                    self.project.join_hint()
                 ));
             }
             return Ok(());

@@ -978,8 +978,9 @@ impl<'a> Keys<'a> {
                 None => {
                     return fail(format!(
                         "this project has no key server and there is no break-glass key at {}; \
-                         to open files with your own key, run: keyko join",
-                        break_glass.display()
+                         to open files with your own key, run: {}",
+                        break_glass.display(),
+                        self.project.join_hint()
                     ));
                 }
             }
@@ -1032,7 +1033,8 @@ impl<'a> Keys<'a> {
                 suggested_name()
             ),
             (None, None) => format!(
-                "level {level} of {project} opens with personal keys, and you have none at {key_desc}; run: keyko join"
+                "level {level} of {project} opens with personal keys, and you have none at {key_desc}; run: {}",
+                self.project.join_hint()
             ),
         }
     }

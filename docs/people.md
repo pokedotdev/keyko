@@ -86,7 +86,22 @@ The last person with a level that has no shared key cannot be removed, since nob
 
 ## A new machine
 
-Copy `~/.config/keyko/key.txt` over (or configure `key_cmd` in `~/.config/keyko/config.toml` if your key lives in a password manager). Or run `keyko join` there and have a maintainer run `keyko people add bob <new key>`: that replaces the old key, gives its files new data keys, and lists the values it could open, to rotate if the old key may have leaked.
+With a recovery code, you need neither your other machine nor a teammate. Once, on a machine that has your key:
+
+```bash
+keyko recovery setup     # writes secrets/recovery/<you>.age, commits and pushes it, prints the code once
+```
+
+Keep the code in your password manager or on paper: it opens your key, so every level you have in every project. One code can serve all your projects (`recovery setup` asks for the one you already use). Then, on the new machine:
+
+```bash
+git clone <repository> && cd <repository>
+keyko join               # paste the recovery code
+```
+
+`join` writes your key to `~/.config/keyko/key.txt` and changes nothing in the repository. `keyko recovery verify` checks a code without changing anything, and `keyko recovery rotate` replaces it; an old code still opens the old file in git history, so if one leaks, replace your key. Coding agents can never use recovery codes.
+
+Without a recovery code, copy `~/.config/keyko/key.txt` over (or configure `key_cmd` in `~/.config/keyko/config.toml` if your key lives in a password manager). Or run `keyko join` there and have a maintainer run `keyko people add bob <new key>`: that replaces the old key, gives its files new data keys, and lists the values it could open, to rotate if the old key may have leaked.
 
 ## Mixing with level keys
 
