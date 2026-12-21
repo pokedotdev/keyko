@@ -1,4 +1,4 @@
-# Proposal: portable personal key (recovery codes)
+# Proposal: portable personal key
 
 Status: draft, for discussion. Nothing here is implemented.
 
@@ -10,24 +10,23 @@ key and without a teammate's help**, and without a server, Tailscale, or a speci
 Today a new machine needs one of:
 
 - a copy of `~/.config/keyko/key.txt` from another machine;
-- `key_cmd` pointing at a password manager you already set up;
+- `key_cmd` pointing at a password manager, configured by hand in `~/.config/keyko/config.toml`;
 - `keyko join` + a maintainer running `keyko people add <you> <new key>` (re-encrypts files, commit,
   push).
 
-Only `key_cmd` meets the goal, and only for people who already use a password manager CLI.
-
 ## Idea
 
-Your personal key travels with the repository, encrypted with a **recovery code**: a random,
-high-entropy code Keyko generates and you store (password manager, paper). On a new machine,
-`keyko join` asks for it and restores the same key.
+The personal key (one per person, for every project) is what travels. A new machine gets it from
+one of two sources, both chosen in `keyko join`:
 
-- The encrypted files in `secrets/` do not change: no `updatekeys`, no rotation, no commit to add a
-  machine.
-- It reuses what Keyko already has: the personal key (one per person, every project) and age
-  scrypt encryption (`keyko keygen --lock`, `keyko_core::encrypt_passphrase`).
-- The post-quantum hybrid key is preserved: scrypt is symmetric.
-- The file is a standard armored age file: `age -d` with the code opens it without Keyko.
+1. **Recovery code.** The key is stored in the repository, encrypted with a random high-entropy code
+   that Keyko generates and you keep (password manager, paper).
+2. **Any command that prints the key.** A password manager, an OS keychain or anything else, through
+   the existing `key_cmd`. Vendors appear only as presets that fill in the command.
+
+Neither changes the encrypted files in `secrets/`: no `updatekeys`, no rotation, no push to add a
+machine. Both keep the post-quantum hybrid key (scrypt is symmetric; `key_cmd` returns the key
+as is).
 
 ## User experience
 
@@ -39,8 +38,8 @@ Your recovery code (shown once; store it in your password manager or on paper):
 
   KEYKO-RECOVERY-7K3M-Q9XW-2HDF-8RTA-VN4C-J6PB-Y
 
-It restores your key on a new machine with: keyko join
-✓ Wrote .recovery/alice.age, committed and pushed
+✓ Wrote secrets/recovery/alice.age
+✓ Committed and pushed: a new machine restores your key with keyko join
 ```
 
 On any new machine:
@@ -48,50 +47,114 @@ On any new machine:
 ```text
 $ git clone git@github.com:acme/storefront.git && cd storefront
 $ keyko join
-Invite or recovery code (hidden): ****
+How do you want to get your key?
+  › Recovery code                        alice has one in this project
+    Password manager or other command
+    Invite code
+    New key (a maintainer adds it)
+
+Recovery code (hidden): ****
 ✓ Restored your key as alice (levels: dev, staging)
 ✓ Saved to ~/.config/keyko/key.txt
 ```
 
-`join` already asks for a hidden invite code. It tells the two apart by prefix (`KEYKO-INVITE-` /
-`KEYKO-RECOVERY-`), so there is one command to learn. Since the personal key is the same for every
-project, restoring it in one repository restores access to all of them.
+- The menu starts on the best available option: "Recovery code" when `secrets/recovery/<you>.age`
+  exists, "Invite code" when `[people]` lists you as invited, otherwise "New key".
+- A pasted code is recognized by its prefix (`KEYKO-RECOVERY-` / `KEYKO-INVITE-`), so choosing the
+  wrong option does not matter.
+- Without a terminal, `join` keeps today's behavior: it reads a code from stdin.
+- The personal key is the same for every project, so restoring it in one repository restores access
+  to all of them.
 
-When a command fails because no personal key exists and `.recovery/<you>.age` is present, the error
-says: `run keyko join and enter your recovery code`.
+When a command fails because no personal key exists, the error points to `keyko join` and names the
+options available in this project.
+
+### Password manager or other command
+
+```text
+Command that prints your key:
+  › 1Password        op read op://Private/keyko/private-key
+    Bitwarden        bw get notes keyko-private-key
+    pass             pass show keyko/private-key
+    macOS Keychain   security find-generic-password -s keyko -w
+    Secret Service   secret-tool lookup service keyko
+    Custom command
+```
+
+A preset only pre-fills an editable command; nothing else depends on the vendor, and "Custom
+command" accepts anything that prints an age key. Keyko then:
+
+1. Runs the command once and checks that the key's public key equals `[people].<you>.key`.
+2. Writes `key_cmd` to `~/.config/keyko/config.toml` (the existing field, with its existing public
+   key cache and agent rules).
+
+Putting the key into the manager in the first place stays the user's job; Keyko only reads.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `keyko recovery setup` | Generate a code, write `.recovery/<you>.age`, commit and push (`--no-push`). Asks whether to reuse a code you already have from another project, so one code covers all of them. |
-| `keyko join` | On a new machine: accepts a recovery code and restores the key (see below). |
+| `keyko join` | Gets your key on a new machine (menu above). |
+| `keyko recovery setup` | Generate a code, write `secrets/recovery/<you>.age`, commit and push (`--no-push`). Asks whether to reuse a code from another project, so one code covers all of them. |
 | `keyko recovery verify` | Ask for the code and confirm it opens your file and matches your key in `[people]`. Writes nothing. |
-| `keyko recovery rotate` | New code, new file. See the limits below: this does not revoke the old code. |
+| `keyko recovery rotate` | New code, new file (see the limits below: it does not revoke the old code). |
 | `keyko recovery remove` | Delete your file (same limits). |
-| `keyko recovery` | Status: who has a recovery file, and whether yours is present. |
+| `keyko recovery` | Status: who has a recovery file, and whether yours is pushed to the remote. |
 
-### Restore steps (`keyko join` with a recovery code)
+### Commit and push
 
-1. Resolve the person: git `user.name`, else ask among the people that have a `.recovery/` file.
-2. Decrypt `.recovery/<person>.age` with the code.
+`recovery setup`, `rotate` and `remove` commit `secrets/` and push it, like `people invite`, with
+`--no-push` to only commit. Reason: the file is useless until it is on the remote. If it stays local
+and the machine is lost, the user finds out exactly when they need it. When the push fails, for
+example on a protected branch, the commit stays and the output says to push it or open a pull
+request; `keyko recovery` keeps reporting "not pushed yet" until it is on the remote.
+
+### Restore steps (recovery code)
+
+1. Resolve the person: git `user.name`, else ask among the people with a recovery file.
+2. Decrypt `secrets/recovery/<person>.age` with the code.
 3. Check that its public key equals `[people].<person>.key`. Otherwise fail with "the recovery file
    is stale; set it up again from a machine with your current key".
-4. Write `~/.config/keyko/key.txt` (0600). Refuse when a different key is already there or
-   `key_cmd` is set (`--force` to replace). Offer `--lock` to protect it with a local passphrase.
+4. Write `~/.config/keyko/key.txt` (0600). Refuse when a different key is already there or `key_cmd`
+   is set (`--force` to replace). Offer `--lock` to protect it with a local passphrase.
 5. No change to the repository.
 
-## Format and location
+## Layout
 
-- `.recovery/<person>.age` at the repository root: the personal key file (the same text as
-  `key.txt`) encrypted with age scrypt, ASCII-armored.
-- **Not under `secrets/`**: `keyko check` in current releases reports any non-`.env` file there as
-  an error and any directory as an unmapped environment. The pre-commit hook would then block
-  teammates who have not upgraded.
-- No change to `secrets/config.toml`: `deny_unknown_fields` would make older clients reject the
+Everything stays in `secrets/`:
+
+```text
+secrets/
+├── config.toml
+├── .sops.yaml
+├── dev.env
+├── production/
+│   └── api.env
+└── recovery/
+    └── alice.age
+```
+
+- `secrets/recovery/<person>.age`: the personal key file (the same text as `key.txt`) encrypted with
+  age scrypt, ASCII-armored, so `age -d` opens it with the code even without Keyko.
+- `recovery` becomes a reserved name: config validation rejects an environment called `recovery`.
+- `secrets/config.toml` does not change: `deny_unknown_fields` would make older clients reject the
   whole config.
-- Code: 128 random bits, Crockford base32, grouped for typing, with a `KEYKO-RECOVERY-` prefix.
-  Case and dashes are ignored on input.
+- Code: 128 random bits, Crockford base32, grouped for typing, with a `KEYKO-RECOVERY-` prefix. Case
+  and dashes are ignored on input.
+
+### Older clients
+
+Current releases of `keyko check` report any non-`.env` file under `secrets/` as an error and any
+directory there as an environment missing from `[[branches]]`. The pre-commit hook would then block
+teammates who have not upgraded. Other commands (`run`, `edit`, `set`, `rekey`) only look at `.env`
+files and are unaffected.
+
+Plan:
+
+1. **Patch release first:** `check` ignores `secrets/recovery/`, and the name is reserved. Small and
+   safe to ship right away.
+2. **Feature release later:** recovery codes and the new `join`. `recovery setup` warns that
+   teammates on releases before the patch will see `check` errors until they upgrade.
 
 ## Security model
 
@@ -99,12 +162,14 @@ says: `run keyko join and enter your recovery code`.
 - **The encrypted file is visible to everyone who can read the repository** (teammates, and the
   public for public repositories), who can try to guess the code offline. That is why the code is
   generated with 128 bits of entropy and user-chosen passphrases are not accepted.
-- **Git history keeps old files.** Rotating or removing the code does not revoke an old one: the
-  old file in history still opens with it. A leaked code is handled like a leaked key: new
-  personal key (`keyko keygen` + `keyko people add <you> <new key>` in each project), which also
-  makes every recovery file for the old key useless, then rotate the values it could read.
-- **Coding agents.** `recovery setup`, `recovery rotate` and restoring through `join` refuse to
-  run in agent mode, so a code is never printed into or read from an agent transcript.
+- **Git history keeps old files.** Rotating or removing the code does not revoke an old one: the old
+  file in history still opens with it. A leaked code is handled like a leaked key: new personal key
+  (`keyko keygen` + `keyko people add <you> <new key>` in each project), which also makes every
+  recovery file for the old key useless, then rotate the values it could read.
+- **Coding agents.** `recovery setup`, `recovery rotate` and `join` refuse to run in agent mode, so a
+  code is never printed into or read from an agent transcript, and an agent cannot set `key_cmd`.
+- **Commands are never taken from the repository.** `key_cmd` is written only to the user's own
+  config, from what the user typed or picked.
 - **Cleanup.** `keyko people remove <person>` (removing the person, not just some levels) also
   deletes their recovery file. Replacing someone's key with `keyko people add` deletes it as well,
   since it would be stale.
@@ -121,25 +186,19 @@ says: `run keyko join and enter your recovery code`.
   second key per person in every file.
 - **Platform passkeys (iCloud Keychain, Google Password Manager).** Usable from a CLI only through a
   browser or native app bound to a domain you control (Relying Party ID), which is infrastructure.
-- **Hardware keys (age plugins for YubiKey, Secure Enclave, TPM).** Good second factor later, but
-  current plugins use classical keys, a regression from `age1pq1` under `require_pq`.
-- **`key_cmd` with a password manager.** Already works. `keyko join` could later offer to configure
-  it as an alternative to a recovery code.
+- **Hardware keys (age plugins for YubiKey, Secure Enclave, TPM).** Good option later, but current
+  plugins use classical keys, a regression from `age1pq1` under `require_pq`.
 
 ## Implementation outline
 
-1. Core: code generation and parsing (`KEYKO-RECOVERY-`), reusing `encrypt_passphrase` and
+1. Patch release: `check` ignores `secrets/recovery/`; `recovery` reserved as an environment name.
+2. Core: code generation and parsing (`KEYKO-RECOVERY-`), reusing `encrypt_passphrase` and
    `decrypt_passphrase`.
-2. CLI: `recovery` subcommands; recovery codes in `join`; agent-mode guards.
-3. Lifecycle: cleanup in `people remove` and key replacement in `people add`; `check` warning;
-   hint when no personal key is found.
-4. Docs: `people.md` ("A new machine"), `commands.md`, `agents.md`.
-5. Tests: round trip, stale file, wrong code, agent refusal, existing key and `key_cmd` refusal,
-   cleanup on removal.
-
-## Open questions
-
-1. Location: `.recovery/` at the root, or under `secrets/` with a minimum-version bump?
-2. Should `recovery setup` commit and push like `people invite`, or only write the file?
-3. Should restoring on a new machine also offer `key_cmd` setup (1Password, Bitwarden) in the same
-   flow?
+3. CLI: `recovery` subcommands with commit and push; the `join` menu with recovery codes and the
+   command source (presets, verification, writing `key_cmd`); agent-mode guards.
+4. Lifecycle: cleanup in `people remove` and key replacement in `people add`; `check` warning; hint
+   when no personal key is found.
+5. Docs: `people.md` ("A new machine"), `commands.md`, `configuration.md`, `agents.md`.
+6. Tests: round trip, stale file, wrong code, agent refusal, existing key and `key_cmd` refusal,
+   command source with a matching and a mismatching key, cleanup on removal, older layout without
+   `secrets/recovery/`.
