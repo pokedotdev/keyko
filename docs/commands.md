@@ -134,6 +134,7 @@ Add `--json` to get one JSON object on stdout, for scripts and agents. It works 
 | `DECRYPT_FAILED` | Your key could not open the file. |
 | `SOURCE_INVALID` | `import` cannot read that `.env` file. The message gives the line. |
 | `PLAN_INVALID` | The plan of `import` has mistakes. The message lists them all. |
+| `TARGET_CHANGED` | A file in `secrets/` changed while `import` was waiting for your answer. Import again. |
 | `VALUE_UNCLEAR` | Programs may read some values in different ways, so `import` needs to know [how to read them](migrating.md#values-that-are-not-clear). |
 | `EXEC_FAILED` | `run` could not start the command. |
 | `CHECK_FAILED` | `check` found errors. |

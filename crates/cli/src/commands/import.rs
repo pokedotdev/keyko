@@ -103,6 +103,9 @@ struct Target {
     /// As people name it, with its level when the name does not say it.
     name: String,
     level: String,
+    /// The file when the plan was worked out, if there was one. What the user says yes to
+    /// depends on it, so another content stops the import.
+    seen: Option<String>,
     values: BTreeMap<String, Incoming>,
     changes: BTreeMap<String, Change>,
 }
@@ -188,8 +191,11 @@ pub(super) fn import(cwd: &Path, options: Options) -> Result<()> {
             crate::output::print_data(prepared.to_json(&ctx.project, false, None));
         } else if options.dry_run {
             info("this was a dry run; nothing changed");
+        } else if prepared.has(Change::Kept) || prepared.has(Change::Present) {
+            info("nothing imported: secrets/ keeps the values it has");
+            prepared.advise(cwd, &ctx.project.root);
         } else {
-            info("nothing to import: secrets/ already has these names");
+            info("nothing to import: secrets/ already has these values");
             prepared.advise(cwd, &ctx.project.root);
         }
         return Ok(());
@@ -621,18 +627,18 @@ impl Ctx {
     fn prepare_import(&self, plan: &Plan, piped: Option<&Zeroizing<String>>) -> Result<Prepared> {
         let root = &self.project.root;
         let mut files: BTreeMap<String, Vec<Var>> = BTreeMap::new();
-        for entry in &plan.import {
-            if files.contains_key(&entry.from) {
+        let mut entries = plan.import.clone();
+        for entry in &mut entries {
+            if let Some(text) = piped {
+                files.insert(entry.from.clone(), parse(text, "stdin")?);
                 continue;
             }
-            let vars = match piped {
-                Some(text) => parse(text, "stdin")?,
-                None => load(
-                    &inside(root, &root.join(&entry.from), &entry.from)?,
-                    &entry.from,
-                )?,
-            };
-            files.insert(entry.from.clone(), vars);
+            // Links and `./` go away, so every file has one name and it is the real one.
+            let path = inside(root, &root.join(&entry.from), &entry.from)?;
+            entry.from = shown(root, &path);
+            if !files.contains_key(&entry.from) {
+                files.insert(entry.from.clone(), load(&path, &entry.from)?);
+            }
         }
 
         let mut wrong: Vec<String> = Vec::new();
@@ -641,7 +647,7 @@ impl Ctx {
         let mut used: BTreeSet<(String, String)> = BTreeSet::new();
         let mut skipped: BTreeSet<(String, String)> = BTreeSet::new();
         let mut line_breaks = Vec::new();
-        for entry in &plan.import {
+        for entry in &entries {
             let from = &entry.from;
             let vars = &files[from];
             let listed = [
@@ -662,6 +668,21 @@ impl Ctx {
             skipped.extend(entry.skip.iter().map(|n| (from.clone(), n.clone())));
 
             let file = self.resolve(&entry.to)?;
+            if self.is_linked(&file) {
+                // Its name, and so its level, may not be the ones of the file it changes.
+                return fail_code(
+                    "INVALID_TARGET",
+                    format!(
+                        "{} is a symbolic link; import into the file it points to",
+                        self.project.show(&file)
+                    ),
+                );
+            }
+            let seen = if file.is_file() {
+                Some(read(&file)?)
+            } else {
+                None
+            };
             let level = self
                 .config()
                 .level_of(&self.project.rel(&file))?
@@ -675,6 +696,7 @@ impl Ctx {
                 file,
                 name,
                 level,
+                seen,
                 values: BTreeMap::new(),
                 changes: BTreeMap::new(),
             });
@@ -786,7 +808,10 @@ impl Ctx {
         } else {
             plain_env_files(root)
                 .into_iter()
-                .filter(|f| !files.contains_key(f))
+                .filter(|f| {
+                    let real = root.join(f).canonicalize();
+                    !real.is_ok_and(|real| files.contains_key(&shown(root, &real)))
+                })
                 .collect()
         };
         line_breaks.sort();
@@ -803,10 +828,11 @@ impl Ctx {
     /// that do not open it leave its names as `Present`.
     fn compare(&self, keys: &Keys, target: &mut Target, must: bool) -> Result<()> {
         self.ensure_file_pq(&target.file)?;
+        self.unchanged(target)?;
         let mut names = Vec::new();
         let mut have = None;
-        if target.file.is_file() {
-            names = dotenv::names(&read(&target.file)?);
+        if let Some(text) = &target.seen {
+            names = dotenv::names(text);
             if target.values.keys().any(|n| names.contains(n))
                 && (must || self.key_for(keys, &target.file).is_ok())
             {
@@ -829,6 +855,32 @@ impl Ctx {
         Ok(())
     }
 
+    /// Whether a file of secrets/ is a link, or is in a linked directory.
+    fn is_linked(&self, file: &Path) -> bool {
+        file.ancestors()
+            .take_while(|path| *path != self.project.dir)
+            .any(Path::is_symlink)
+    }
+
+    /// Fails when a target is not what it was when the plan was worked out.
+    fn unchanged(&self, target: &Target) -> Result<()> {
+        let now = if target.file.is_file() {
+            Some(read(&target.file)?)
+        } else {
+            None
+        };
+        if now == target.seen && !self.is_linked(&target.file) {
+            return Ok(());
+        }
+        fail_code(
+            "TARGET_CHANGED",
+            format!(
+                "{} changed in the meantime, so nothing was imported; import again to see what would change now",
+                self.project.show(&target.file)
+            ),
+        )
+    }
+
     /// Writes every target, or none. Each is encrypted and opened again before the first write.
     /// False when a level could not be opened to check it.
     fn apply_import(&self, keys: &Keys, prepared: &Prepared) -> Result<bool> {
@@ -849,9 +901,8 @@ impl Ctx {
             }
             // Only encrypted text goes there.
             let copy = staging.path().join(format!("{i}.env"));
-            let before = if target.file.is_file() {
-                let before = read(&target.file)?;
-                write(&copy, &before)?;
+            let before = if let Some(before) = &target.seen {
+                write(&copy, before)?;
                 let key = self.key_for(keys, &target.file)?;
                 for (name, incoming) in &writes {
                     let value = Zeroizing::new(
@@ -868,7 +919,7 @@ impl Ctx {
                         Some(value.as_bytes()),
                     )?;
                 }
-                Some(before)
+                Some(before.clone())
             } else {
                 let mut plain = Zeroizing::new(String::new());
                 for (name, incoming) in &writes {
@@ -900,6 +951,9 @@ impl Ctx {
                 Err(e) => return Err(e),
             }
             staged.push((target, read(&copy)?, before));
+        }
+        for target in &prepared.targets {
+            self.unchanged(target)?;
         }
         for (done, (target, text, _)) in staged.iter().enumerate() {
             let written = target
@@ -978,6 +1032,12 @@ impl Prepared {
         self.targets.iter().map(|t| t.writes().count()).sum()
     }
 
+    fn has(&self, change: Change) -> bool {
+        self.targets
+            .iter()
+            .any(|t| t.changes.values().any(|c| *c == change))
+    }
+
     fn amount(&self) -> String {
         count(self.writes(), "value")
     }
@@ -1030,7 +1090,8 @@ impl Prepared {
         };
         let replaced =
             in_targets(&|i, c| c == Change::Replaced || (c == Change::Present && i.overwrite));
-        let kept = in_targets(&|i, c| c == Change::Kept || (c == Change::Present && !i.overwrite));
+        let kept = in_targets(&|_, c| c == Change::Kept);
+        let present = in_targets(&|i, c| c == Change::Present && !i.overwrite);
         let mut left: Vec<String> = self
             .sources
             .iter()
@@ -1046,7 +1107,10 @@ impl Prepared {
             format!("Replaces {}.", few(&replaced))
         }];
         if !kept.is_empty() {
-            notes.push(format!("Already there, not changed: {}.", few(&kept)));
+            notes.push(format!("secrets/ keeps another value: {}.", few(&kept)));
+        }
+        if !present.is_empty() {
+            notes.push(format!("Already there, not changed: {}.", few(&present)));
         }
         if !left.is_empty() {
             notes.push(format!("Left out: {}.", few(&left)));
@@ -1117,10 +1181,20 @@ impl Prepared {
                 committed.join(", ")
             ));
         }
-        let only_there: Vec<String> = files
+        let mut only_there: Vec<String> = files
             .iter()
             .flat_map(|s| s.skipped.iter().map(move |n| format!("{n} in {}", s.name)))
             .collect();
+        for t in &self.targets {
+            for (name, i) in t.values.iter().filter(|(_, i)| i.from != "-") {
+                if matches!(t.changes[name], Change::Kept | Change::Present) {
+                    only_there.push(format!(
+                        "{} in {} (secrets/ keeps another value)",
+                        i.old_name, i.from
+                    ));
+                }
+            }
+        }
         if !only_there.is_empty() {
             steps.push(format!(
                 "not imported: {}; before deleting a file, save what you still need from it",

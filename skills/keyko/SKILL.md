@@ -35,7 +35,7 @@ keyko doctor                 # when something fails: what is wrong and how to fi
 
 A target names a file: `dev` is `secrets/dev.env`, `production/api` is `secrets/production/api.env`, and `auto` is the file for the current branch. In `secrets/config.toml`, `[[files]]` gives the level of each file.
 
-Add `--json` to `doctor`, `whoami`, `people`, `check`, `recovery` and `run` to get `{"ok":true,"data":...}` or `{"ok":false,"error":{"code","message","action"}}`. Decide by `error.code`, not by the message. `error.action` is the command that fixes it.
+Add `--json` to `doctor`, `whoami`, `people`, `check`, `recovery`, `import` and `run` to get `{"ok":true,"data":...}` or `{"ok":false,"error":{"code","message","action"}}`. Decide by `error.code`, not by the message. `error.action` is the command that fixes it.
 
 ## Run a command with secrets
 

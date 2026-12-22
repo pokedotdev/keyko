@@ -90,7 +90,7 @@ An agent can still open a `.env` file by itself, because it is plain text. The [
 
 "Asks you" needs `keyko mcp`. Without it, or in the terminal, keyko refuses and prints the command for you to run.
 
-These limits are a guardrail, not a boundary. An agent that controls your shell can get around them. For a real boundary, [give it its own key](#give-an-agent-its-own-key).
+These limits are a guardrail, not a boundary. An agent that controls your shell can get around them, and one that can write in the project can edit `secrets/config.toml` or copy a file to another level. For a real boundary, [give it its own key](#give-an-agent-its-own-key).
 
 ### How keyko detects agents
 
