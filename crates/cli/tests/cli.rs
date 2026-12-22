@@ -5154,6 +5154,7 @@ fn imports_env_files_with_a_plan_and_never_shows_values() {
         "line breaks become \\n in PEM",
         "apps/api/.env.production was committed to git",
         "imported 7 values, and checked that they open",
+        "not imported: OLD_TOKEN in .env; before deleting",
         "rm .env apps/api/.env.production",
     ] {
         assert!(r.stderr.contains(text), "{text}: {}", r.stderr);
@@ -5238,7 +5239,7 @@ fn agents_import_after_asking_the_user() {
     assert_eq!(v["code"], "SOURCE_INVALID", "{v}");
     let (ok, v) = agent.call("check_import", args.clone(), &decline());
     let moves = ".env -> dev (4), apps/api/.env.production -> production/api (3)";
-    let notes = "Nothing is replaced. Left out: OLD_TOKEN.";
+    let notes = "Nothing is replaced. Left out: OLD_TOKEN in .env.";
     assert!(ok && v["applied"] == false, "{v}");
     assert_eq!(
         v["summary"],

@@ -64,7 +64,7 @@ Before anything changes, you see where everything goes:
 ```text
 Import 20 values into the secrets of storefront?
 .env -> dev (12), apps/api/.env.production -> production/api (8)
-Nothing is replaced. Left out: OLD_TOKEN.
+Nothing is replaced. Left out: OLD_TOKEN in .env.
 ```
 
 This question appears for every import, also for `dev`. A yes covers only that import. Your `.env` files stay as they are, so you can delete them when everything works.

@@ -611,7 +611,7 @@ impl Ctx {
         let verified = self.apply_import(&keys, &prepared)?;
         let mut data = report(&prepared, "Imported", Some(verified));
         let mut next = prepared.leftovers(&self.project.root, &self.project.root);
-        next.push("run keyko check, and commit secrets/".into());
+        next.push("run keyko check; then secrets/ is ready to commit".into());
         data["next"] = json!(next);
         Ok(data)
     }
@@ -1034,7 +1034,10 @@ impl Prepared {
         let mut left: Vec<String> = self
             .sources
             .iter()
-            .flat_map(|s| s.skipped.iter().map(|n| printable(n)))
+            .flat_map(|s| {
+                let file = printable(&s.name);
+                s.skipped.iter().map(move |n| format!("{n} in {file}"))
+            })
             .collect();
         left.extend(self.left.iter().map(|f| printable(f)));
         let mut notes = vec![if replaced.is_empty() {
@@ -1112,6 +1115,16 @@ impl Prepared {
             steps.push(format!(
                 "{} was committed to git, so its values stay in the history: rotate them",
                 committed.join(", ")
+            ));
+        }
+        let only_there: Vec<String> = files
+            .iter()
+            .flat_map(|s| s.skipped.iter().map(move |n| format!("{n} in {}", s.name)))
+            .collect();
+        if !only_there.is_empty() {
+            steps.push(format!(
+                "not imported: {}; before deleting a file, save what you still need from it",
+                only_there.join(", ")
             ));
         }
         if !files.is_empty() {

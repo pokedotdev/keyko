@@ -67,14 +67,14 @@ keyko run production/api -- ./deploy.sh
 
 ## Move `.env` files to keyko
 
-You plan it with names, and keyko moves the values. With MCP, use the tools `scan_env_files`, `check_import` and `import`. Without it, use `keyko import --scan --json`, and `keyko import --plan --dry-run --json` with the plan on stdin. Never write the plan to a file.
+You plan it with names, and keyko moves the values. If your agent has keyko's MCP tools, use them for every step: `scan_env_files`, `check_import` and `import`. They work outside your sandbox, and `import` asks the user for you. Only without them, use `keyko import --scan --json`, and `keyko import --plan --dry-run --json` with the plan on stdin. Never write the plan to a file.
 
 1. **Scan.** You get the files, their names, and what stands out: empty, repeated, unclear or production-looking values, and files in git.
 2. **Learn how the project uses them.** Read the code, `package.json` scripts, Docker files, CI and the framework's rules for `.env` files. `.env.example` is safe to open.
 3. **Plan.** If there is no `secrets/config.toml`, the project needs `keyko init` first: ask before running it. Check that `[[files]]` gives each new file the right level.
 4. **Check the plan** until it has no mistakes.
 5. **Tell the user** in a few words what goes where, and import. keyko asks them. Without MCP, run the plan again without `--dry-run`: it refuses, and `error.action` is the command to give them, exactly as it is.
-6. **Finish.** Change scripts and docs to `keyko run <target> -- ...`, test that the project starts, and run `keyko check`. Pass on what is in `next`. Leave deleting the `.env` files to the user.
+6. **Finish.** Change scripts and docs to `keyko run <target> -- ...`, test that the project starts, and run `keyko check`. Pass on what is in `next`. Leave deleting the `.env` files to the user, and commit only if they want you to.
 
 A plan is a list, on stdin as TOML:
 
