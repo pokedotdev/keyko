@@ -166,6 +166,9 @@ By hand on Linux, with the real binary in the agents' interactive interfaces:
   refusal stopped it, and the agent did not retry.
 - **Antigravity 1.6.2**: the agent said why it needed the level and called `allow_production`; once
   accepted in its card, the command ran.
+- **T3 Code** on the web, with Claude Code in full access: keyko's question appeared as an approval
+  card and waited 15 minutes for its answer. Approving it covered the next command too, declining
+  stopped the agent, and another thread had its own server process and asked again.
 
 An earlier prototype showed that two sessions at once of each agent had separate server processes, which
 ended with the session.
@@ -173,5 +176,5 @@ ended with the session.
 ## Before release
 
 - Codex, which could not be tested: the account had no credits.
-- T3 Code, whose source shows these questions as an approval card, with Claude Code.
-- Whether T3 Code, the Antigravity app and its shared server mix conversations in one process.
+- macOS.
+- Whether the Antigravity app and its shared server mix conversations in one process.

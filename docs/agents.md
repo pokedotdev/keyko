@@ -73,6 +73,8 @@ File: secrets/production/api.env
 { "permissions": { "allow": ["mcp(keyko/status)", "mcp(keyko/names)", "mcp(keyko/run)", "mcp(keyko/set_random)", "mcp(keyko/unset)", "mcp(keyko/sync)"] } }
 ```
 
+**T3 Code**: add keyko to its MCP servers, with the command `keyko` and the argument `mcp`. With Claude Code, the question appears as an approval card, even in full access, and each thread asks on its own. **Approve** covers the session; the card has no **Only this command**.
+
 **Agents without restrictions.** The question belongs to the agent, and keyko trusts its answer. An agent set to never ask may turn it down or accept it for you: Codex with full access is reported to turn it down, and then keyko gives you the command as usual.
 
 From the terminal nothing changes: `keyko run production/api` under an agent is refused, with the command for you.
