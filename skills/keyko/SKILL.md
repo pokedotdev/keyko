@@ -64,6 +64,8 @@ By default you cannot open or change existing files of `preview`, `production` o
    keyko sync production/api --dry-run            # if the project pushes it to Dokploy
    ```
 
+If you have keyko's MCP tools (`run`, `set_random`, `sync`...), use them for this instead: keyko asks the user in your interface, and once they accept, that level stays open for the session. Say first, in chat, why you need it, and keep the command short: they see it. If keyko answers `APPROVAL_REQUIRED`, call the tool it names (`allow_production`) and repeat. After `APPROVAL_DENIED`, do not retry until the user tells you to.
+
 `edit`, `sync`, `keygen --level`, `install-hook`, `rotate-level`, `people add`/`invite`/`remove` and accepting invites are refused for agents by default unless explicitly enabled in `[agents].allow` of `secrets/config.toml`. Personal key commands (`keygen --upgrade`, `--lock`, `--unlock`, `--passphrase`) and unlocking passphrase-protected key files are always refused for agents; ask the user to run those commands. Recovery codes (`recovery setup`/`verify`/`rotate`/`remove`, `join` with a code) and `join --key-cmd` are always refused too: never ask the user for a recovery code.
 
 ## Getting dev access
@@ -92,6 +94,8 @@ On a git conflict in `secrets/<file>.env`, resolve the key lines like any confli
 | --- | --- |
 | `agents can only open ... files ...; ask the user to run it: keyko ...` | Expected when the level is not allowed by `[agents].levels` (`dev` by default). Give the user that command. |
 | `agents cannot ...; ask the user to run it: keyko ...` | Same: `edit`, `sync`, `keygen --level`, `install-hook`, `rotate-level`, `people add`/`invite`/`remove` and accepting invites require explicit `[agents].allow` opt-in; personal key commands (`keygen --upgrade`/`--lock`/`--unlock`/`--passphrase`) are always for people. |
+| `the user did not allow ...` | They said no. Do not retry or look for another way: ask how to go on. |
+| `agents need the user's permission for ...; ask the user to run it: keyko ...` | Your interface could not ask them. Give them that command. |
 | `your key file ... is passphrase-protected; agents cannot unlock it` | The user locked their key file with `--lock`. Give them the exact command to run themselves. |
 | `your key is provided by key_cmd; agents cannot invoke it by default ...` | The user stores their key in a password manager via `key_cmd`. Give them the command to run (or they can configure `agent_key_file` in `~/.config/keyko/config.toml`). |
 | `level dev of <project> opens with personal keys, and you have none ...; run: keyko join` | See [Getting dev access](#getting-dev-access). |

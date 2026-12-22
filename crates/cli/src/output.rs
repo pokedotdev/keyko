@@ -22,7 +22,7 @@ pub fn json() -> bool {
     JSON.load(Ordering::Relaxed)
 }
 
-fn error_value(err: &Error) -> Value {
+pub fn error_value(err: &Error) -> Value {
     json!({
         "code": err.code,
         "message": err.message,

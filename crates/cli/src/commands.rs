@@ -6,12 +6,14 @@ use std::io::{BufRead, IsTerminal, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 
 use keyko_core::{
     decrypt_passphrase, encrypt_passphrase, generate_key, is_encrypted_key_file, is_pq_public_key,
     is_public_key, key_env_var, short_public_key, valid_name,
 };
 
+use crate::approval::{Approver, Kind, Request};
 use crate::config::{AgentCapability, AppKind, Config, Project};
 use crate::dokploy::Dokploy;
 use crate::keys::{
@@ -24,6 +26,7 @@ use crate::{Cmd, Error, PairCmd, PeopleCmd, RecoveryCmd, Result, dotenv, fail, f
 
 mod doctor;
 mod key_cmd;
+mod mcp;
 mod recovery;
 
 /// The commands `--json` covers: their output, or for `run` its own errors.
@@ -55,6 +58,7 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
     let cmd = match cmd {
         Cmd::Init { name, project } => return init(&cwd, name, project),
         Cmd::Doctor => return doctor::doctor(&cwd),
+        Cmd::Mcp => return mcp::serve(cwd),
         Cmd::Join {
             name,
             no_push,
@@ -84,9 +88,7 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
         }
         other => other,
     };
-    let ctx = Ctx {
-        project: Project::find(&cwd)?,
-    };
+    let ctx = Ctx::new(Project::find(&cwd)?);
     match cmd {
         Cmd::Init { .. }
         | Cmd::Join { .. }
@@ -94,7 +96,8 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
         | Cmd::Keygen { lock: true, .. }
         | Cmd::Keygen { unlock: true, .. }
         | Cmd::Audit { .. }
-        | Cmd::Doctor => {
+        | Cmd::Doctor
+        | Cmd::Mcp => {
             unreachable!("handled above")
         }
         Cmd::People { full, cmd } => ctx.people(cmd.unwrap_or(PeopleCmd::List { full }), full),
@@ -125,8 +128,15 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
             random,
         } => {
             let file = ctx.resolve(&target)?;
+            // A new file encrypts with public keys only, so it needs no permission.
+            let keys = if file.is_file() {
+                require_variable(&name)?;
+                ctx.ensure_file_pq(&file)?;
+                ctx.authorize(&file, Operation::Set(&name))?.0
+            } else {
+                Keys::new(&ctx.project)
+            };
             let value = read_value(&name, random)?;
-            let keys = Keys::new(&ctx.project);
             ctx.set_value(&keys, &file, &name, &value)
         }
         Cmd::Unset { target, name } => ctx.unset(&target, &name),
@@ -144,7 +154,7 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
             dry_run,
             yes,
             deploy,
-        } => ctx.sync(&target, dry_run, yes, deploy),
+        } => ctx.sync(&target, dry_run, yes, deploy).map(drop),
         Cmd::Pair(pair) => ctx.pair(pair),
         Cmd::Keygen {
             level: None,
@@ -181,6 +191,40 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
 
 struct Ctx {
     project: Project,
+    /// Who asks the user what an agent may not do on its own; only `keyko mcp` can.
+    approver: Option<Rc<dyn Approver>>,
+}
+
+/// What an agent may ask the user to allow.
+enum Operation<'a> {
+    Run(&'a [String]),
+    Set(&'a str),
+    Unset(&'a str),
+    Sync { dry_run: bool, deploy: bool },
+}
+
+impl Operation<'_> {
+    /// How the question shows it.
+    fn describe(&self) -> (&'static str, String) {
+        match self {
+            Operation::Run(cmd) => (
+                "Runs",
+                cmd.iter()
+                    .map(|a| shell_quote(a))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            Operation::Set(name) => ("Sets", name.to_string()),
+            Operation::Unset(name) => ("Removes", name.to_string()),
+            Operation::Sync { dry_run: true, .. } => {
+                ("Compares with Dokploy", "changes nothing".into())
+            }
+            Operation::Sync { deploy: true, .. } => {
+                ("Saves to Dokploy", "and redeploys the application".into())
+            }
+            Operation::Sync { .. } => ("Saves to Dokploy", "without redeploying".into()),
+        }
+    }
 }
 
 fn read(file: &Path) -> Result<String> {
@@ -260,6 +304,13 @@ fn read_value(name: &str, random: Option<usize>) -> Result<zeroize::Zeroizing<St
         return fail("values cannot span lines");
     }
     Ok(value)
+}
+
+fn require_variable(name: &str) -> Result<()> {
+    if !dotenv::valid_var(name) || name.starts_with("sops_") {
+        return fail(format!("invalid name: {name}"));
+    }
+    Ok(())
 }
 
 /// Asks on the terminal; anything but y/yes is no.
@@ -475,7 +526,7 @@ fn keygen_upgrade(cwd: &Path) -> Result<()> {
         let mine = Keys::new(&project).mine();
         match mine.person {
             Some((name, current_key)) if !is_pq_public_key(&current_key) => {
-                let ctx = Ctx { project };
+                let ctx = Ctx::new(project);
                 match ctx.add_person(&name, Some(&pq_pub), &[], None, pre_unlocked) {
                     Ok(Some(added)) => {
                         info(&format!(
@@ -761,7 +812,7 @@ fn accept_invite(project: Project, code: &str, no_push: bool) -> Result<()> {
             "your personal key is a legacy X25519 key; upgrade it with: keyko keygen --upgrade",
         );
     }
-    let ctx = Ctx { project };
+    let ctx = Ctx::new(project);
     let mut keys_for_join = vec![private];
     keys_for_join.extend(file.private_keys()?);
     let combined = zeroize::Zeroizing::new(
@@ -877,6 +928,13 @@ env = "preview"
 }
 
 impl Ctx {
+    fn new(project: Project) -> Ctx {
+        Ctx {
+            project,
+            approver: None,
+        }
+    }
+
     fn config(&self) -> &Config {
         &self.project.config
     }
@@ -983,11 +1041,74 @@ impl Ctx {
             .collect()
     }
 
+    /// The keys to work on a file with. When an agent may not do it, asks the user first if there is
+    /// a way to. The flag says whether they allowed it.
+    fn authorize(&self, file: &Path, operation: Operation) -> Result<(Keys<'_>, bool)> {
+        let keys = Keys::new(&self.project);
+        if !crate::keys::is_agent() {
+            return Ok((keys, false));
+        }
+        let config = self.config();
+        let mut files = vec![file.to_path_buf()];
+        let sync = matches!(operation, Operation::Sync { .. });
+        if sync {
+            files.extend(self.dokploy_credentials());
+        }
+        let levels = if crate::keys::key_in_environment() {
+            // sops uses that key as is, whatever the level.
+            BTreeSet::new()
+        } else {
+            self.levels_of(&files)?
+        };
+        let closed: BTreeSet<String> = levels
+            .iter()
+            .filter(|l| !config.agents.allows_level(l))
+            .cloned()
+            .collect();
+        let publishes = sync && !config.agents.allows(AgentCapability::Dokploy);
+        let Some(approver) = &self.approver else {
+            // Nobody to ask: opening a closed level says what the user can run.
+            return Ok((keys, false));
+        };
+        if closed.is_empty() && !publishes {
+            return Ok((keys, false));
+        }
+        let keys = Keys::approved(&self.project, closed.clone());
+        keys.can_open(&levels)?;
+        let mut asked = closed;
+        if publishes {
+            asked.insert(config.level_of(&self.project.rel(file))?.to_string());
+        }
+        approver.allow(&Request {
+            project: config.project.clone(),
+            root: self.project.root.clone(),
+            levels: asked.into_iter().collect(),
+            kind: if publishes { Kind::Sync } else { Kind::Secrets },
+            file: self.project.show(file),
+            action: operation.describe(),
+        })?;
+        Ok((keys, true))
+    }
+
     fn key_for(&self, keys: &Keys, file: &Path) -> Result<KeyEnv> {
         keys.for_levels(&self.levels_of([&file.to_path_buf()])?)
     }
 
+    /// The command replaces this process: its arguments pass through untouched, and the values
+    /// exist only in its environment.
     fn run(&self, target: &str, optional: bool, cmd: &[String]) -> Result<()> {
+        let (mut command, _) = self.prepare_run(target, optional, cmd)?;
+        let err = command.exec();
+        fail_code("EXEC_FAILED", format!("cannot run {}: {err}", cmd[0]))
+    }
+
+    /// A command with a file's variables in its environment, and the file as plain text.
+    fn prepare_run(
+        &self,
+        target: &str,
+        optional: bool,
+        cmd: &[String],
+    ) -> Result<(Command, zeroize::Zeroizing<String>)> {
         let file = self.resolve(target)?;
         let mut command = Command::new(&cmd[0]);
         command
@@ -1012,14 +1133,12 @@ impl Ctx {
                 self.project.show(&file)
             ));
         } else {
-            let keys = Keys::new(&self.project);
+            let (keys, _) = self.authorize(&file, Operation::Run(cmd))?;
             let plain = self.decrypt(&keys, &file)?;
             command.envs(dotenv::pairs(&plain));
+            return Ok((command, plain));
         }
-        // The command replaces this process: its arguments pass through untouched, and the values
-        // exist only in its environment.
-        let err = command.exec();
-        fail_code("EXEC_FAILED", format!("cannot run {}: {err}", cmd[0]))
+        Ok((command, zeroize::Zeroizing::default()))
     }
 
     fn ensure_file_pq(&self, file: &Path) -> Result<()> {
@@ -1050,9 +1169,7 @@ impl Ctx {
     }
 
     fn set_value(&self, keys: &Keys, file: &Path, name: &str, value: &str) -> Result<()> {
-        if !dotenv::valid_var(name) || name.starts_with("sops_") {
-            return fail(format!("invalid name: {name}"));
-        }
+        require_variable(name)?;
         self.ensure_file_pq(file)?;
         let sops = self.sops()?;
         if file.is_file() {
@@ -1092,7 +1209,7 @@ impl Ctx {
             return fail(format!("invalid name: {name}"));
         }
         self.ensure_file_pq(&file)?;
-        let keys = Keys::new(&self.project);
+        let (keys, _) = self.authorize(&file, Operation::Unset(name))?;
         let key = self.key_for(&keys, &file)?;
         self.sops()?.output(
             &key,
@@ -1162,6 +1279,23 @@ impl Ctx {
         Ok(())
     }
 
+    fn dokploy_credentials_name(&self) -> String {
+        self.config()
+            .dokploy
+            .as_ref()
+            .map(|d| d.credentials.clone())
+            .unwrap_or_else(|| "ops.env".into())
+    }
+
+    /// The file `dokploy` would open for the API key, unless the environment has one.
+    fn dokploy_credentials(&self) -> Option<PathBuf> {
+        if std::env::var("DOKPLOY_API_KEY").is_ok_and(|v| !v.is_empty()) {
+            return None;
+        }
+        let file = self.project.dir.join(self.dokploy_credentials_name());
+        file.is_file().then_some(file)
+    }
+
     /// DOKPLOY_API_KEY and DOKPLOY_URL from the environment, else from the credentials file.
     fn dokploy(&self, keys: &Keys) -> Result<Dokploy> {
         let settings = self.config().dokploy.clone();
@@ -1170,10 +1304,7 @@ impl Ctx {
         let key = match key {
             Some(key) => zeroize::Zeroizing::new(key),
             None => {
-                let credentials = settings
-                    .as_ref()
-                    .map(|d| d.credentials.clone())
-                    .unwrap_or_else(|| "ops.env".into());
+                let credentials = self.dokploy_credentials_name();
                 let file = self.project.dir.join(&credentials);
                 if !file.is_file() {
                     return fail(format!(
@@ -1212,12 +1343,15 @@ impl Ctx {
         }
     }
 
-    fn sync(&self, target: &str, dry_run: bool, yes: bool, deploy: bool) -> Result<()> {
-        self.refuse_agent(AgentCapability::Dokploy, "sync secrets to Dokploy")?;
+    /// Returns what changed, by name.
+    fn sync(&self, target: &str, dry_run: bool, yes: bool, deploy: bool) -> Result<Vec<String>> {
+        if self.approver.is_none() {
+            self.refuse_agent(AgentCapability::Dokploy, "sync secrets to Dokploy")?;
+        }
         let file = self.existing(target)?;
         let show = self.project.show(&file);
         let id = self.app_of(&file)?;
-        let keys = Keys::new(&self.project);
+        let (keys, allowed) = self.authorize(&file, Operation::Sync { dry_run, deploy })?;
         let wanted = self.decrypt(&keys, &file)?;
         let wanted = wanted.trim_end_matches('\n');
         let dokploy = self.dokploy(&keys)?;
@@ -1234,9 +1368,9 @@ impl Ctx {
                 eprintln!("  {change}");
             }
             if dry_run {
-                return Ok(());
+                return Ok(changes);
             }
-            if !yes && !confirm(&format!("Save these to Dokploy {name}?"))? {
+            if !yes && !allowed && !confirm(&format!("Save these to Dokploy {name}?"))? {
                 return fail("nothing saved");
             }
             dokploy
@@ -1252,7 +1386,7 @@ impl Ctx {
         } else if !changes.is_empty() && !dry_run {
             info("the app keeps its old values until it is redeployed (--deploy)");
         }
-        Ok(())
+        Ok(changes)
     }
 
     /// Compares key names only with every application in [dokploy.apps].
@@ -1832,9 +1966,7 @@ impl Ctx {
         }
         let (private, public) = generate_key();
         self.deliver(&keys, level, &private, &public, out, deploy)?;
-        let rotated = Ctx {
-            project: self.set_level_public_key(level, &public)?,
-        };
+        let rotated = Ctx::new(self.set_level_public_key(level, &public)?);
         rotated.project.write_sops_yaml()?;
         // New data keys and updated recipients in one pass while the old level key still opens the files.
         rotated.rotate_and_update_keys(&files, &old)?;
@@ -2127,7 +2259,7 @@ impl Ctx {
         if project.config.sops_yaml().is_ok() {
             project.write_sops_yaml()?;
         }
-        Ok(Ctx { project })
+        Ok(Ctx::new(project))
     }
 
     fn people_add(&self, name: &str, key: Option<&str>, levels: &[String]) -> Result<()> {
@@ -2297,12 +2429,10 @@ impl Ctx {
         };
         let text =
             self.edited_config(|doc| set_person(doc, name, &key, &new_levels, invited.as_deref()))?;
-        let updated = Ctx {
-            project: Project {
-                config: Config::parse(&text)?,
-                ..self.project.clone()
-            },
-        };
+        let updated = Ctx::new(Project {
+            config: Config::parse(&text)?,
+            ..self.project.clone()
+        });
         // The files of their levels that are not encrypted for them yet (or still for an old key).
         let stale = updated.stale_files(&new_levels)?;
         let rotate = match &replaced {
@@ -2403,12 +2533,10 @@ impl Ctx {
             }
         })?;
         let new = Config::parse(&text).map_err(|e| format!("cannot remove {name}: {e}"))?;
-        let updated = Ctx {
-            project: Project {
-                config: new,
-                ..self.project.clone()
-            },
-        };
+        let updated = Ctx::new(Project {
+            config: new,
+            ..self.project.clone()
+        });
         // The files they could open and will not: new data keys, then without their key.
         let mut affected = Vec::new();
         for file in self.files_for_key(&person.key)? {
