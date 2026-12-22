@@ -3072,6 +3072,174 @@ fn a_person_key_in_age_key_txt_works_for_agents() {
     assert!(!cmd.status().unwrap().success());
 }
 
+/// A project where alice's registered key is in `.age/key.txt` and her personal key is another.
+/// Returns the repo and the paths of the project key and the personal key.
+fn two_key_repo(registered: &Key, personal: &Key) -> (Repo, String, String) {
+    let repo = Repo::new();
+    std::fs::write(repo.path("secrets/config.toml"), people_config(registered)).unwrap();
+    std::fs::create_dir_all(repo.path(".age")).unwrap();
+    let project_file = repo.path(".age/key.txt");
+    let personal_file = repo.path(".age/personal.txt");
+    for (path, k) in [(&project_file, registered), (&personal_file, personal)] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("{}\n", k.private)).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let text = |p: PathBuf| p.to_str().unwrap().to_string();
+    (repo, text(project_file), text(personal_file))
+}
+
+#[test]
+fn doctor_and_recovery_know_a_person_by_the_key_in_age_key_txt() {
+    if !has_sops() {
+        return;
+    }
+    let (alice, other) = (key(), key());
+    let (repo, project_file, personal_file) = two_key_repo(&alice, &other);
+    let mut env = vec![
+        ("KEYKO_KEY_FILE", personal_file.as_str()),
+        ("KEYKO_BREAK_GLASS_KEY_FILE", project_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    env.extend(GIT_ENV);
+    repo.set_as("dev", "A", "a", &env);
+    assert_eq!(repo.value("dev", "A", &env).stdout, "a");
+
+    let knows_alice = |env: &[(&str, &str)]| {
+        let who = json_of(&repo.run_env(&["whoami", "--json"], "", env));
+        assert_eq!(who["data"]["person"], "alice", "{who}");
+        let r = repo.run_env(&["doctor", "--json"], "", env);
+        let v = json_of(&r);
+        let items = doctor_items(&v, "Your key");
+        assert!(
+            items.iter().any(|i| i.1.contains("you are alice")),
+            "{items:?}"
+        );
+        assert!(!r.all().contains("people add"), "{}", r.all());
+        assert!(!r.all().contains("no key here"), "{}", r.all());
+        assert!(
+            items.iter().all(|i| i.0 == "ok" || i.0 == "info"),
+            "{items:?}"
+        );
+        for level in who["data"]["levels"].as_array().unwrap() {
+            let want = format!("{}: your key", level.as_str().unwrap());
+            let access = doctor_items(&v, "Access");
+            assert!(access.iter().any(|i| i.1 == want), "{want}: {access:?}");
+        }
+    };
+    knows_alice(&env);
+    // Without a personal key at all.
+    let mut only_project = env.clone();
+    only_project[0].1 = "/nonexistent/key.txt";
+    knows_alice(&only_project);
+
+    // A key_cmd that has not run stays that way.
+    let marker = repo.path(".age/key_cmd-ran");
+    let cmd = format!("touch {} && cat {personal_file}", marker.display());
+    let mut with_cmd = env.clone();
+    with_cmd[0].1 = "";
+    with_cmd.push(("KEYKO_KEY_CMD", &cmd));
+    let v = json_of(&repo.run_env(&["doctor", "--json"], "", &with_cmd));
+    assert!(!marker.exists());
+    let items = doctor_items(&v, "Your key");
+    assert!(
+        items.iter().any(|i| i.1.contains("you are alice")),
+        "{items:?}"
+    );
+
+    // The recovery code holds the registered key, not the other one.
+    git_out(&repo.root, &["add", "secrets"]);
+    git_out(&repo.root, &["commit", "-q", "-m", "secrets"]);
+    let r = repo.run_env(&["recovery", "setup", "--no-push"], "", &env);
+    assert!(r.ok(), "{}", r.stderr);
+    let code = recovery_code(&r.stdout);
+    let plain =
+        keyko_core::decrypt_passphrase(&repo.read("secrets/recovery/alice.age"), &code).unwrap();
+    assert!(plain.contains(&alice.private) && !plain.contains(&other.private));
+
+    // Locked: the .pub file is enough. Without it, doctor does not guess or suggest a new key.
+    let mut locking = env.clone();
+    locking.push(("KEYKO_PASSPHRASE", "pw"));
+    let r = repo.run_env(&["keygen", "--lock", "--out", &project_file], "", &locking);
+    assert!(r.ok(), "{}", r.stderr);
+    knows_alice(&env);
+    std::fs::remove_file(format!("{project_file}.pub")).unwrap();
+    let r = repo.run_env(&["doctor", "--json"], "", &env);
+    assert!(!r.all().contains("people add"), "{}", r.all());
+    let items = doctor_items(&json_of(&r), "Your key");
+    assert!(
+        items
+            .iter()
+            .any(|i| i.1.contains(&project_file) && i.2.as_deref() == Some("keyko whoami")),
+        "{items:?}"
+    );
+
+    // A key that really is not in [people] still gets the command that adds it.
+    let mut stranger = env.clone();
+    stranger[1].1 = "/nonexistent/key.txt";
+    let r = repo.run_env(&["doctor"], "", &stranger);
+    assert!(r.stdout.contains("keyko people add"), "{}", r.stdout);
+}
+
+#[test]
+fn upgrades_a_registered_key_in_age_key_txt_to_the_personal_key() {
+    if !has_sops() {
+        return;
+    }
+    for locked in [false, true] {
+        let (alice, personal) = (legacy_key(), key());
+        let (repo, project_file, personal_file) = two_key_repo(&alice, &personal);
+        let mut env = vec![
+            ("KEYKO_KEY_FILE", personal_file.as_str()),
+            ("KEYKO_BREAK_GLASS_KEY_FILE", project_file.as_str()),
+            ("KEYKO_SERVER", "off"),
+            ("KEYKO_PASSPHRASE", "pw"),
+        ];
+        env.extend(GIT_ENV);
+        repo.set_as("dev", "A", "a", &env);
+        let v = json_of(&repo.run_env(&["doctor", "--json"], "", &env));
+        let items = doctor_items(&v, "Your key");
+        assert!(
+            items
+                .iter()
+                .any(|i| i.2.as_deref() == Some("keyko keygen --upgrade")),
+            "{items:?}"
+        );
+        if locked {
+            let r = repo.run_env(&["keygen", "--lock"], "", &env);
+            assert!(r.ok(), "{}", r.stderr);
+        }
+        let r = repo.run_env(&["keygen", "--upgrade"], "", &env);
+        assert!(r.ok(), "locked {locked}: {}", r.stderr);
+        assert!(
+            r.stderr.contains("upgraded alice"),
+            "locked {locked}: {}",
+            r.all()
+        );
+        let config = repo.read("secrets/config.toml");
+        assert!(config.contains(&personal.public) && !config.contains(&alice.public));
+        env[1].1 = "/nonexistent/key.txt";
+        assert_eq!(repo.value("dev", "A", &env).stdout, "a", "locked {locked}");
+    }
+
+    // Already post-quantum in .age/key.txt: nothing in the project changes.
+    let (alice, personal) = (key(), key());
+    let (repo, project_file, personal_file) = two_key_repo(&alice, &personal);
+    let env = [
+        ("KEYKO_KEY_FILE", personal_file.as_str()),
+        ("KEYKO_BREAK_GLASS_KEY_FILE", project_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    let before = repo.read("secrets/config.toml");
+    let r = repo.run_env(&["keygen", "--upgrade"], "", &env);
+    assert!(
+        r.ok() && r.stdout.contains("already uses a post-quantum key"),
+        "{}",
+        r.all()
+    );
+    assert_eq!(before, repo.read("secrets/config.toml"));
+}
+
 #[test]
 fn init_starts_a_project_opened_by_your_own_key() {
     if !has_sops() {
