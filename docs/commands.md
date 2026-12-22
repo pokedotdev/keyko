@@ -27,7 +27,7 @@ Copies values from `.env` files into `secrets/`, encrypted. It shows names, neve
 
 It imports everything or nothing, checks that the values open again, and never changes or deletes your `.env` files. If `secrets/` already has another value for a name, it keeps that one, unless you list the name in `--overwrite`.
 
-Coding agents can scan and do dry runs. To import, they give you the command.
+Coding agents can scan and do dry runs. To import, [they ask you](agents.md#import-env-files) first.
 
 ## People and keys
 

@@ -2337,7 +2337,17 @@ fn agents_ask_the_user_through_mcp() {
     let mut agent = Agent::connect(&repo, "claude-code", QUESTIONS, &me);
     assert_eq!(
         agent.tools(),
-        ["status", "names", "run", "set_random", "unset", "sync"]
+        [
+            "status",
+            "names",
+            "run",
+            "scan_env_files",
+            "check_import",
+            "import",
+            "set_random",
+            "unset",
+            "sync"
+        ]
     );
 
     // Levels open to agents, and names, ask nothing. Values do not come back.
@@ -5184,6 +5194,122 @@ fn imports_env_files_with_a_plan_and_never_shows_values() {
         .map(|v| v["change"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(changes, BTreeSet::from(["present".into(), "same".into()]));
+}
+
+#[test]
+fn agents_import_after_asking_the_user() {
+    if !has_sops() {
+        return;
+    }
+    let (repo, file) = import_repo();
+    let me = [("KEYKO_KEY_FILE", file.as_str()), ("KEYKO_SERVER", "off")];
+    let quiet = |v: &Value| {
+        for secret in ["v-", "sk_live", "postgres:"] {
+            assert!(!v.to_string().contains(secret), "shows a value: {v}");
+        }
+    };
+    let args = json!({ "plan": [
+        { "from": ".env", "to": "dev", "skip": ["OLD_TOKEN"], "expand": ["URL"] },
+        {
+            "from": "apps/api/.env.production", "to": "production/api",
+            "rename": { "DB": "DATABASE_URL" }, "literal": ["PEM"],
+        },
+    ]});
+    let mut agent = Agent::connect(&repo, "claude-code", QUESTIONS, &me);
+
+    // Looking and checking ask nothing, and every mistake comes back by name.
+    let (ok, v) = agent.call("scan_env_files", json!({}), &decline());
+    assert!(ok && v["files"].as_array().unwrap().len() == 3, "{v}");
+    quiet(&v);
+    let bad = json!({ "plan": [{ "from": ".env", "to": "dev" }] });
+    let (_, v) = agent.call("import", bad, &accept());
+    assert_eq!(v["code"], "VALUE_UNCLEAR", "{v}");
+    quiet(&v);
+    for bad in [
+        json!({ "plan": [] }),
+        json!({}),
+        json!({ "plan": [{ "from": ".env" }] }),
+    ] {
+        let (_, v) = agent.call("import", bad, &accept());
+        assert_eq!(v["code"], "PLAN_INVALID", "{v}");
+    }
+    let outside = json!({ "plan": [{ "from": "/etc/hostname", "to": "dev" }] });
+    let (_, v) = agent.call("import", outside, &accept());
+    assert_eq!(v["code"], "SOURCE_INVALID", "{v}");
+    let (ok, v) = agent.call("check_import", args.clone(), &decline());
+    let moves = ".env -> dev (4), apps/api/.env.production -> production/api (3)";
+    let notes = "Nothing is replaced. Left out: OLD_TOKEN.";
+    assert!(ok && v["applied"] == false, "{v}");
+    assert_eq!(
+        v["summary"],
+        format!("Would import 7 values: {moves}. {notes}")
+    );
+    quiet(&v);
+    assert!(agent.asked().is_empty());
+
+    // The question says where everything goes. A no changes nothing.
+    let (_, v) = agent.call("import", args.clone(), &decline());
+    assert_eq!(v["code"], "APPROVAL_DENIED", "{v}");
+    let question = format!("Import 7 values into the secrets of demo?\n{moves}\n{notes}");
+    assert_eq!(agent.asked(), [question]);
+    assert!(!repo.path("secrets/dev.env").exists());
+
+    // Agents that cannot ask get the command for the user.
+    let mut plain = Agent::connect(&repo, "plain", "{}", &me);
+    let (_, v) = plain.call("import", args.clone(), &accept());
+    assert_eq!(v["code"], "AGENT_REFUSED", "{v}");
+    let action = v["action"].as_str().unwrap();
+    assert!(
+        action.starts_with("keyko import --plan <<'PLAN'\n"),
+        "{action}"
+    );
+    assert!(!repo.path("secrets/dev.env").exists());
+
+    let (ok, v) = agent.call("import", args.clone(), &accept());
+    assert!(ok && v["applied"] == true && v["verified"] == true, "{v}");
+    assert_eq!(v["summary"], format!("Imported 7 values: {moves}. {notes}"));
+    let next = v["next"].to_string();
+    assert!(
+        next.contains("rotate them") && next.contains("rm .env apps/api/.env.production"),
+        "{v}"
+    );
+    quiet(&v);
+    assert_eq!(agent.asked().len(), 1);
+    let url = repo.value("production/api", "DATABASE_URL", &me).stdout;
+    assert_eq!(url, "postgres://v-prod");
+
+    // That yes was for that import only.
+    let (_, v) = agent.call("run", show_a("production/api"), &decline());
+    assert_eq!(v["code"], "APPROVAL_DENIED", "{v}");
+    agent.asked();
+
+    // Values already there stay, unless the plan names them and the user sees it. Nothing to
+    // write asks nothing.
+    std::fs::write(repo.path("b.env"), "DATABASE_URL=v-other\n").unwrap();
+    let mut b = json!({ "plan": [{ "from": "b.env", "to": "production/api" }] });
+    let (ok, v) = agent.call("import", b.clone(), &decline());
+    assert!(ok && v["applied"] == false, "{v}");
+    assert!(agent.asked().is_empty());
+    b["plan"][0]["overwrite"] = json!(["DATABASE_URL"]);
+    let (ok, v) = agent.call("import", b, &accept());
+    assert!(ok, "{v}");
+    let asked = agent.asked();
+    assert!(
+        asked[0].ends_with("\nReplaces DATABASE_URL in production/api."),
+        "{asked:?}"
+    );
+    let url = repo.value("production/api", "DATABASE_URL", &me).stdout;
+    assert_eq!(url, "v-other");
+
+    // Antigravity asked with its own card before calling.
+    std::fs::write(repo.path("b.env"), "LATE=v-late\n").unwrap();
+    let mut other = Agent::connect(&repo, "antigravity-client", QUESTIONS, &me);
+    let late = json!({ "plan": [{ "from": "b.env", "to": "production/api" }] });
+    let (ok, v) = other.call("import", late, &decline());
+    assert!(ok && v["applied"] == true, "{v}");
+    assert!(other.asked().is_empty());
+    let (_, v) = other.call("run", show_a("production/api"), &accept());
+    assert_eq!(v["code"], "APPROVAL_REQUIRED", "{v}");
 }
 
 #[test]

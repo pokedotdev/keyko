@@ -3,6 +3,7 @@
 keyko detects coding agents and limits what they can open. By default, an agent can use `dev` and nothing else. For the rest, it asks you.
 
 - [Connect your agent](#connect-your-agent)
+- [Import `.env` files](#import-env-files)
 - [What agents may do](#what-agents-may-do)
 - [Change what agents may do](#change-what-agents-may-do)
 - [Give an agent its own key](#give-an-agent-its-own-key)
@@ -49,10 +50,26 @@ Antigravity asks before every tool, and cannot show keyko's question. There, key
 To be asked only about those, allow the others in `~/.gemini/antigravity-cli/settings.json`:
 
 ```json
-{ "permissions": { "allow": ["mcp(keyko/status)", "mcp(keyko/names)", "mcp(keyko/run)", "mcp(keyko/set_random)", "mcp(keyko/unset)", "mcp(keyko/sync)"] } }
+{ "permissions": { "allow": ["mcp(keyko/status)", "mcp(keyko/names)", "mcp(keyko/scan_env_files)", "mcp(keyko/check_import)", "mcp(keyko/run)", "mcp(keyko/set_random)", "mcp(keyko/unset)", "mcp(keyko/sync)"] } }
 ```
 
-Do not allow `mcp(keyko/*)`: it includes `allow_production`.
+Do not allow `mcp(keyko/*)` or `mcp(keyko/import)`. For `allow_production` and `import`, that card is the only question you get.
+
+## Import `.env` files
+
+Ask your agent to move the project's `.env` files to keyko. It reads your code to decide where each one goes, and works with names only: keyko moves the values and never shows them.
+
+Before anything changes, you see where everything goes:
+
+```text
+Import 20 values into the secrets of storefront?
+.env -> dev (12), apps/api/.env.production -> production/api (8)
+Nothing is replaced. Left out: OLD_TOKEN.
+```
+
+This question appears for every import, also for `dev`. A yes covers only that import. Your `.env` files stay as they are, so you can delete them when everything works.
+
+An agent can still open a `.env` file by itself, because it is plain text. The [skill](#teach-your-agent) tells it not to.
 
 ## What agents may do
 
@@ -62,7 +79,7 @@ Do not allow `mcp(keyko/*)`: it includes `allow_production`.
 | List the names in any file | Yes |
 | Use other levels | Asks you |
 | Save to Dokploy with `sync` | Asks you |
-| Import `.env` files | Plans it, and gives you the command |
+| Import `.env` files | Asks you, every time |
 | Open a decrypted file with `edit` | No |
 | Add or remove people, accept invites | No |
 | Install git hooks | No |

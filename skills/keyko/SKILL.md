@@ -1,6 +1,6 @@
 ---
 name: keyko
-description: Use keyko to work with a project's encrypted secrets (a secrets/ folder with config.toml and SOPS-encrypted .env files). Use it when a command needs secrets or environment variables, when adding, changing or removing a secret, when a secrets file has a git conflict, or when a build or check fails with a "keyko:" error.
+description: Use keyko to work with a project's encrypted secrets (a secrets/ folder with config.toml and SOPS-encrypted .env files). Use it when a command needs secrets or environment variables, when adding, changing or removing a secret, when moving .env files to keyko, when a secrets file has a git conflict, or when a build or check fails with a "keyko:" error.
 ---
 
 # keyko for agents
@@ -10,6 +10,7 @@ A project with `secrets/config.toml` keeps its secrets in git, encrypted. `keyko
 ## Rules
 
 - **Never show a secret value.** Do not print, log or paste one. Do not run `env`, `printenv`, `set`, `cat` or `sops` to read secrets.
+- **Never open a `.env` file** that may hold real values. `keyko import --scan` shows its names.
 - **Never read key files**: `.age/`, `~/.config/keyko/` or any other.
 - **Use secrets only through `keyko run`.** Never write a decrypted file to disk.
 - **Do not ask for values or recovery codes in chat.** When you need a new value, give the user the `keyko set` command to run.
@@ -63,6 +64,67 @@ keyko set production/api STRIPE_KEY               # asks for the value, hidden
 keyko set preview/web SESSION_SECRET --random 32
 keyko run production/api -- ./deploy.sh
 ```
+
+## Move `.env` files to keyko
+
+You plan it with names, and keyko moves the values. With MCP, use the tools `scan_env_files`, `check_import` and `import`. Without it, use `keyko import --scan --json`, and `keyko import --plan --dry-run --json` with the plan on stdin. Never write the plan to a file.
+
+1. **Scan.** You get the files, their names, and what stands out: empty, repeated, unclear or production-looking values, and files in git.
+2. **Learn how the project uses them.** Read the code, `package.json` scripts, Docker files, CI and the framework's rules for `.env` files. `.env.example` is safe to open.
+3. **Plan.** If there is no `secrets/config.toml`, the project needs `keyko init` first: ask before running it. Check that `[[files]]` gives each new file the right level.
+4. **Check the plan** until it has no mistakes.
+5. **Tell the user** in a few words what goes where, and import. keyko asks them. Without MCP, run the plan again without `--dry-run`: it refuses, and `error.action` is the command to give them, exactly as it is.
+6. **Finish.** Change scripts and docs to `keyko run <target> -- ...`, test that the project starts, and run `keyko check`. Pass on what is in `next`. Leave deleting the `.env` files to the user.
+
+A plan is a list, on stdin as TOML:
+
+```bash
+keyko import --plan --dry-run --json <<'PLAN'
+[[import]]
+from = ".env"
+to = "dev"
+skip = ["OLD_TOKEN"]
+
+[[import]]
+from = "apps/api/.env.production"
+to = "production/api"
+rename = { DB = "DATABASE_URL" }
+PLAN
+```
+
+Other settings: `only`, `literal`, `expand` and `overwrite`. Every name with a value must be imported or skipped.
+
+**Decide by yourself** whatever you can, and mention it in the summary. Good defaults:
+
+| Case | Default |
+| --- | --- |
+| `.env`, `.env.local`, `.env.development` | `dev` |
+| `.env.production` and similar | `production/<app>` |
+| Several apps | One file for each app |
+| The same name in `.env` and `.env.local` | Keep the one the framework uses, and skip the other |
+| A variable that nothing seems to use | Import it |
+| An unclear value | `expand` if the project's loader resolves `$NAME`; otherwise `literal` |
+| A value that `secrets/` already has | Keep the one in `secrets/` |
+
+**Ask only when a mistake would give access to more people or lose a value**, and the project does not settle it:
+
+- A production-looking key is in a development file.
+- Two files have different values for the same place.
+- You cannot tell which environment a file is for.
+
+Ask everything at once, with what you recommend.
+
+## Talk to the user
+
+This is a guide; you decide how to write each message. Short and plain works best: the result first, then one next step. Leave out how keyko works inside, and lists that nobody needs to read.
+
+> I'll move 20 secrets to keyko: 12 to `dev` and 8 to `production/api`. I leave out `OLD_TOKEN`, because nothing uses it. Accept the question to continue.
+
+> One question: `STRIPE_KEY` in `.env` looks like a production key. I recommend moving it to `production/api`, so not everyone with `dev` can use it. Shall I?
+
+> Done: 20 secrets are in keyko, and the app starts. `.env.production` was in git, so change those 8 values when you can.
+
+## What is for the user
 
 Some things are for the user unless `[agents].allow` includes them: `edit`, `sync`, `install-hook`, accepting an invite, and `people add`, `invite` or `remove`. Recovery codes, passphrases and `keygen --upgrade`, `--lock` or `--unlock` are always for the user.
 
