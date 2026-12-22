@@ -3,7 +3,7 @@
 ```bash
 nix develop               # cargo, sops and age
 cargo test                # all the tests
-nix build .#keyko         # the CLI, with sops included
+nix build .#keyko         # the CLI, with sops included; CI builds it too
 ```
 
 The integration tests run the real binary in temporary git repositories, with temporary keys. They need `sops`: without it they are skipped, unless `KEYKO_REQUIRE_SOPS=1` is set, as in CI and `nix develop`.
@@ -27,7 +27,7 @@ The integration tests run the real binary in temporary git repositories, with te
 4. Tag it and push the tag:
 
    ```bash
-   git tag -m "keyko 0.6.2" v0.6.2 && git push origin v0.6.2
+   git tag -m "keyko 0.6.3" v0.6.3 && git push origin v0.6.3
    ```
 
 [`release.yml`](../.github/workflows/release.yml) then builds the binaries and publishes them to GitHub, crates.io and npm. A published version cannot be replaced.
