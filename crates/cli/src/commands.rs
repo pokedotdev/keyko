@@ -560,6 +560,18 @@ fn keygen_upgrade(cwd: &Path) -> Result<()> {
         let mine = Keys::new(&project).mine();
         match mine.person {
             Some((name, current_key)) if !is_pq_public_key(&current_key) => {
+                // The registered key can be in .age/key.txt instead: the files open with that one.
+                if let Some(KeyEnv::Keys(joined)) = &mut pre_unlocked
+                    && let Some(other) = mine
+                        .files
+                        .iter()
+                        .find(|f| f.public.contains(&current_key) && !f.is_path(&path))
+                {
+                    for private in other.private_keys()? {
+                        joined.push('\n');
+                        joined.push_str(&private);
+                    }
+                }
                 let ctx = Ctx::new(project);
                 match ctx.add_person(&name, Some(&pq_pub), &[], None, pre_unlocked) {
                     Ok(Some(added)) => {

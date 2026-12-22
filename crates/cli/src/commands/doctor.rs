@@ -82,6 +82,8 @@ enum Peek {
     },
     /// Locked, and no `.pub` sidecar says which key it holds.
     LockedUnknown,
+    /// The file is there but has no age key in it.
+    Empty,
     /// `key_cmd`, with the public keys cached from its last run, if any.
     Command(Option<Vec<String>>),
     Unreadable(String),
@@ -112,7 +114,7 @@ fn peek_file(path: &Path) -> Peek {
     }
     let (_, public) = parse_key_pairs(&text);
     if public.is_empty() {
-        return Peek::Unreadable("it holds no age key".into());
+        return Peek::Empty;
     }
     Peek::File {
         public,
@@ -125,6 +127,45 @@ fn loose_mode(path: &Path) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
     (mode & 0o077 != 0).then_some(mode)
+}
+
+/// Warns when others can read a private key file.
+fn warn_loose_mode(key: &mut Section, path: &Path) {
+    if let Some(mode) = loose_mode(path) {
+        key.fix(
+            Status::Warning,
+            format!(
+                "{} has permissions {mode:04o}; private keys should be 0600",
+                path.display()
+            ),
+            format!("chmod 600 {}", shell_quote(&path.display().to_string())),
+        );
+    }
+}
+
+/// What `.age/key.txt` says about who you are, when your personal key does not.
+enum Fallback {
+    /// Not looked at, or nobody's key.
+    Nobody,
+    /// The person in `[people]` it belongs to, and their registered key.
+    Person(String, String),
+    LockedUnknown,
+    Unreadable(String),
+}
+
+/// The second place `Keys::try_mine` looks for a person, read without unlocking anything.
+fn peek_fallback(config: &Config, path: &Path) -> Fallback {
+    match peek_file(path) {
+        Peek::File { public, .. } if !public.iter().any(|k| config.break_glass.contains(k)) => {
+            public
+                .iter()
+                .find_map(|k| config.person_of(k).map(|(n, _)| (n.to_string(), k.clone())))
+                .map_or(Fallback::Nobody, |(name, k)| Fallback::Person(name, k))
+        }
+        Peek::LockedUnknown => Fallback::LockedUnknown,
+        Peek::Unreadable(why) => Fallback::Unreadable(why),
+        _ => Fallback::Nobody,
+    }
 }
 
 pub(super) fn doctor(cwd: &Path) -> Result<()> {
@@ -202,27 +243,51 @@ fn inspect(cwd: &Path, asks: bool) -> Vec<Section> {
             );
         }
     }
+    // Whether `Keys::try_mine` gets past an unknown personal key: a user can unlock it or run
+    // key_cmd, an agent may not.
+    let mut can_ask = !agent;
     let (peek, label) = match resolve_personal_key_source(agent) {
-        Ok(PersonalKeySource::Command { cmd, .. }) => (
-            Peek::Command(read_key_cmd_pub_cache(&cmd)),
-            "key_cmd".to_string(),
-        ),
+        Ok(PersonalKeySource::Command { cmd, allow_agent }) => {
+            can_ask |= allow_agent;
+            (
+                Peek::Command(read_key_cmd_pub_cache(&cmd)),
+                "key_cmd".to_string(),
+            )
+        }
         Ok(PersonalKeySource::File(path) | PersonalKeySource::AgentFile(path)) => {
-            if let Some(mode) = loose_mode(&path) {
-                key.fix(
-                    Status::Warning,
-                    format!(
-                        "{} has permissions {mode:04o}; private keys should be 0600",
-                        path.display()
-                    ),
-                    format!("chmod 600 {}", shell_quote(&path.display().to_string())),
-                );
-            }
+            warn_loose_mode(&mut key, &path);
             (peek_file(&path), path.display().to_string())
         }
         Err(e) => (Peek::Unreadable(e.message), personal_key_label(agent)),
     };
+    // Who you are, found in the same order as `Keys::try_mine`: your personal key, then
+    // `.age/key.txt` when it holds the key of someone in [people].
+    let break_glass = project.map(|p| Keys::new(p).break_glass_file());
+    let mut person = project.and_then(|p| match &peek {
+        Peek::File { public, .. } | Peek::Command(Some(public)) => public
+            .iter()
+            .find_map(|k| p.config.person_of(k).map(|(n, _)| n.to_string())),
+        _ => None,
+    });
+    let look_further = match &peek {
+        Peek::Unreadable(_) => false,
+        Peek::LockedUnknown | Peek::Command(None) => can_ask,
+        _ => person.is_none(),
+    };
+    let fallback = match (project, &break_glass) {
+        (Some(p), Some(path)) if look_further => peek_fallback(&p.config, path),
+        _ => Fallback::Nobody,
+    };
+    let mut fallback_key = None;
+    if let Fallback::Person(name, k) = &fallback {
+        person = Some(name.clone());
+        fallback_key = Some(k);
+    }
     let public: Option<Vec<String>> = match peek {
+        Peek::Missing if fallback_key.is_some() => {
+            key.add(Status::Info, format!("no personal key at {label}"));
+            None
+        }
         Peek::Missing => {
             key.fix(
                 Status::Warning,
@@ -235,6 +300,13 @@ fn inspect(cwd: &Path, asks: bool) -> Vec<Section> {
             key.add(
                 Status::Error,
                 format!("cannot read your key at {label}: {why}"),
+            );
+            None
+        }
+        Peek::Empty => {
+            key.add(
+                Status::Error,
+                format!("cannot read your key at {label}: it holds no age key"),
             );
             None
         }
@@ -285,15 +357,42 @@ fn inspect(cwd: &Path, asks: bool) -> Vec<Section> {
             key.add(Status::Ok, "post-quantum (ML-KEM-768 + X25519)");
         }
     }
-    let person = project.and_then(|p| {
-        public
-            .as_ref()?
-            .iter()
-            .find_map(|k| p.config.person_of(k).map(|(n, _)| n.to_string()))
-    });
-    if let (Some(p), Some(public)) = (project, &public) {
-        match &person {
-            Some(name) => {
+    if let Some(path) = &break_glass {
+        match &fallback {
+            Fallback::Nobody => {}
+            Fallback::Person(_, k) => {
+                warn_loose_mode(&mut key, path);
+                key.add(
+                    Status::Ok,
+                    format!("{} holds your key for this project", path.display()),
+                );
+                if !is_pq_public_key(k) {
+                    key.fix(
+                        Status::Warning,
+                        "your key for this project is a legacy X25519 key, not post-quantum",
+                        "keyko keygen --upgrade",
+                    );
+                }
+            }
+            Fallback::LockedUnknown => key.fix(
+                Status::Info,
+                format!(
+                    "{} is passphrase-locked and has no .pub file, so it may hold your key for this project",
+                    path.display()
+                ),
+                "keyko whoami",
+            ),
+            Fallback::Unreadable(why) => {
+                key.add(
+                    Status::Error,
+                    format!("cannot read {}: {why}", path.display()),
+                );
+            }
+        }
+    }
+    if let Some(p) = project {
+        match (&person, &public) {
+            (Some(name), _) => {
                 key.add(
                     Status::Ok,
                     format!(
@@ -302,7 +401,10 @@ fn inspect(cwd: &Path, asks: bool) -> Vec<Section> {
                     ),
                 );
             }
-            None if !p.config.people.is_empty() => {
+            // Only when the other key file cannot be yours: adding a key can replace the current one.
+            (None, Some(public))
+                if !p.config.people.is_empty() && matches!(fallback, Fallback::Nobody) =>
+            {
                 let preferred = public
                     .iter()
                     .find(|k| is_pq_public_key(k))
@@ -319,7 +421,7 @@ fn inspect(cwd: &Path, asks: bool) -> Vec<Section> {
                     ),
                 );
             }
-            None => {}
+            _ => {}
         }
     }
     if agent && let Some(path) = UserConfig::load().ok().and_then(|c| c.agent_key_path()) {
@@ -337,7 +439,9 @@ fn inspect(cwd: &Path, asks: bool) -> Vec<Section> {
     let keys = Keys::new(p);
     let server = keys.server();
     let break_glass = keys.break_glass_file();
-    let has_break_glass = break_glass.is_file() && (!agent || config.agents.allow_break_glass);
+    let has_break_glass = fallback_key.is_none()
+        && break_glass.is_file()
+        && (!agent || config.agents.allow_break_glass);
 
     // Access per level.
     let mut access = Section::new("Access");
