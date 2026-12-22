@@ -69,7 +69,7 @@ Import 20 values into the secrets of storefront?
 Nothing is replaced. Left out: OLD_TOKEN in .env.
 ```
 
-This question appears for every import, also for `dev`. A yes covers only that import. Your `.env` files stay as they are, so you can delete them when everything works.
+This question appears for every import, also for `dev`. A yes covers only that import, and if a file in `secrets/` changes while you decide, nothing is imported. Your `.env` files stay as they are, so you can delete them when everything works.
 
 An agent can still open a `.env` file by itself, because it is plain text. The [skill](#teach-your-agent) tells it not to.
 

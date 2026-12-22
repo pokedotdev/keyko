@@ -97,6 +97,9 @@ Commands it starts get `KEYKO_AGENT=1`, so a nested `keyko` is in agent mode too
 | `unset` | `target`, `name` | Done |
 | `sync` | `target`, `dry_run`, `deploy` | Changed key names |
 
+Version 0.6.2 added `scan_env_files`, `check_import` and `import`. `import` asks every time, and its yes
+is never remembered (see [Agents](../agents.md#import-env-files)).
+
 - Every tool takes an optional `directory`, for apps that start servers outside the project.
 - `run` replaces secret values of 6 characters or more in the output with their name, and truncates
   long output. This helps against accidents: an agent can encode a value before printing it.
@@ -133,8 +136,8 @@ nor a downgrade are affected.
 
 ## Limits
 
-- An agent with your shell can still unset the variables that identify it, or edit the config. For a
-  boundary, give the agent a key of its own that only opens `dev`.
+- An agent with your shell can still unset the variables that identify it, edit the config, or copy a
+  file to another level. For a boundary, give the agent a key of its own that only opens `dev`.
 - "Allow for this session" trusts the agent with any command on that level, and a command can print
   or send the values it gets. The same is true of the levels in `[agents].levels`, with no question.
 - keyko trusts the agent's answer. One set to never ask may refuse or accept for the user: Codex in
