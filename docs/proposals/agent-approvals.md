@@ -18,7 +18,7 @@ Turn it on once, in your own `~/.config/keyko/config.toml`:
 agent_approvals = true
 ```
 
-Add keyko to your agent once, and let the agent use its tools without asking (keyko does the asking):
+Add keyko to your agent once:
 
 ```bash
 claude mcp add keyko -- keyko mcp
@@ -26,56 +26,65 @@ codex mcp add keyko -- keyko mcp
 agy mcp add keyko keyko mcp
 ```
 
-When the agent asks for something that needs you:
+The levels in `[agents].levels` never open a window. When the agent asks for any other:
 
 ```text
 An agent asks for access
 
 Project:  storefront
+Level:    production
 File:     production/api
 Command:  ./deploy.sh
 
-"Allow for this session" covers any command with this file,
-outside the agent's sandbox, until the agent closes.
+"Allow for this session" covers any command, set and unset
+with every production file, until the agent closes.
 
 [Deny]   [Allow once]   [Allow for this session]
 ```
 
 No answer in 60 seconds, or closing the window, means no.
 
-## What needs approval
+## Who decides
 
-| Request | Through MCP | Through the CLI, in agent mode |
-| --- | --- | --- |
-| `status`, `names` | Never asks | Never asks (as today) |
-| `run`, level in `[agents].levels` | **Asks** (see below) | Runs (as today) |
-| `run`, any other level | Asks | Asks, only "Allow once" |
-| `set`, `unset`, level in `[agents].levels` | Done | Done (as today) |
-| `set`, `unset`, any other level | Asks | Asks, only "Allow once" |
-| `sync`, without `dokploy` in `[agents].allow` | Asks | Asks, only "Allow once" |
+| Request | Decided by |
+| --- | --- |
+| `status`, `names` | Nobody: no secret is opened |
+| `run`, `set`, `unset` on a level in `[agents].levels` | The agent's own mode (its rules, its reviewer, or its prompt) |
+| `run`, `set`, `unset` on any other level | The person, in the window |
+| `sync`, without `dokploy` in `[agents].allow`, or on any other level | The person, in the window |
+| Recovery codes, personal key management, `join --key-cmd`, `edit`, the break-glass key | Never approvable |
 
-- **Off, or no desktop** (SSH, CI, a sandbox): what would ask is refused with the command for the
-  user, as today.
-- **Never approvable:** recovery codes, personal key management, `join --key-cmd`, `edit` and the
-  break-glass key. `people`, `rotate-level`, `keygen --level` and hooks keep depending on
-  `[agents].allow`.
+- The same rules apply through MCP and through the CLI in agent mode.
+- **Off, or no desktop** (SSH, CI, a sandbox): what would open a window is refused with the command
+  for the user, as today.
+- `people`, `rotate-level`, `keygen --level` and hooks keep depending on `[agents].allow`.
 - keyko checks first what a click cannot fix: a missing file, or a level the person does not have.
   Those fail with today's errors and no window.
 
-### Why `run` through MCP always asks
+### Two layers, without asking twice
 
-An MCP server runs outside the agent's sandbox. In the prototype, with the Codex and Antigravity
-sandboxes on, it had network access and could write to the home directory. A `run` tool that did not
-ask would let a sandboxed agent execute anything on the machine, even with `dev` secrets. One
-"Allow for this session" covers a normal working session, and `keyko run dev` from the agent's
-terminal keeps working inside its sandbox without asking.
+Agents already judge whether a command is safe: Claude Code's auto mode, Codex's auto-review, or a
+prompt. keyko does not repeat that. It only guards the levels nobody gave to agents, because it cannot
+know whether a call was reviewed or the agent runs without restrictions.
 
-The other tools take no command, so they follow the level rule.
+An MCP server runs outside the agent's sandbox: in the prototype, with the Codex and Antigravity
+sandboxes on, it had network access and could write to the home directory. So the `run` tool is
+annotated as destructive and open-world, which is what makes agents review it, and the docs do not
+suggest allowing it permanently where the agent has a reviewer.
+
+Antigravity asks for every MCP tool by default and documents no reviewer. There, the standard answer is
+its own rule, once, in `~/.gemini/antigravity-cli/settings.json`; the window still guards the other
+levels:
+
+```json
+{ "permissions": { "allow": ["mcp(keyko/*)"] } }
+```
 
 ## The session
 
-- A grant covers one project, one file, its level and one operation. Allowing `run` on
-  `production/api` allows neither `set` on it nor `run` on `production/web`.
+- A grant covers one level of one project: `run`, `set` and `unset` with all its files. Allowing
+  `production` does not allow `staging`.
+- `sync` is granted apart, also per level, because it publishes.
 - It lives only in the memory of the `keyko mcp` process. No file is written, so there is none to
   forge or clean up.
 - It ends when the agent closes the server, or after 1 hour without use. The hour uses wall-clock
@@ -139,8 +148,8 @@ desktop the code stays `AGENT_REFUSED`, and the message says why there was no wi
 
 - An agent with your shell can still unset the variables that identify it, or edit the config. For a
   boundary, give the agent a key of its own that only opens `dev`.
-- "Allow for this session" trusts the agent with any command on that file, and a command can print
-  or send the values it gets.
+- "Allow for this session" trusts the agent with any command on that level, and a command can print
+  or send the values it gets. The same is true of the levels in `[agents].levels`, with no window.
 - The window appears on the machine that runs the agent. From a phone, nobody sees it and it is
   refused.
 - An app that shares one server process between conversations shares its grants too.
@@ -154,6 +163,11 @@ desktop the code stays `AGENT_REFUSED`, and the message says why there was no wi
 - **Each agent's permission rules.** Three formats, and keyko cannot know whether anyone was asked.
 - **Allow for 15 minutes.** Interrupts long tasks, stays open after short ones, and would need a file
   to work across processes.
+- **A bypass of our own** (`keyko mcp --bypass LEVELS`, per agent). The agent's own rule and
+  `[agents].levels` cover almost the same with nothing new to explain, and a bypass makes it easy to
+  leave `production` open by accident. What it would add is a permission for one person or one agent;
+  it can come later without breaking anything.
+- **Asking on every `run` through MCP.** Repeats the agent's own review.
 - **A background service.** Something else to install and keep running, for no gain here.
 
 ## What the prototype showed
@@ -170,6 +184,10 @@ Linux (niri, `zenity` 4.2.2), with each agent's command line in non-interactive 
 - Two sessions at once of each agent had separate server processes, which stayed the same between
   calls and ended with the session.
 - Closing the window counted as a denial.
+- Claude Code's auto mode let MCP calls through without asking. Codex's auto-review is documented to
+  cover MCP tools that need approval, but was not tested.
+- In Antigravity, a rule for the server let its tools run without a prompt, and a rule for another
+  server did not.
 
 ## Plan
 
