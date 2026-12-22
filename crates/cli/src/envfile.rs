@@ -30,6 +30,8 @@ pub struct Var {
     pub line: usize,
     quote: Quote,
     text: Zeroizing<String>,
+    /// The file sets it more than once, so a reference to it depends on where it is.
+    repeated: bool,
 }
 
 /// Why a file cannot be read, and where.
@@ -114,12 +116,14 @@ pub fn parse(text: &str) -> Result<Vec<Var>, Unreadable> {
                 why: "has control characters",
             });
         }
+        let before = vars.len();
         vars.retain(|v| v.name != name);
         vars.push(Var {
             name: name.to_string(),
             line: start,
             quote,
             text: value,
+            repeated: vars.len() < before,
         });
     }
     Ok(vars)
@@ -179,8 +183,14 @@ impl Var {
             Some("has a $ that may refer to another variable")
         } else if self.quote == Quote::Double && self.text.contains('\\') {
             Some("has backslash escapes, such as \\n")
+        } else if self.quote == Quote::Backtick {
+            Some("is in backticks, which some tools read as quotes and a shell runs as a command")
+        } else if self.quote != Quote::Single && self.text.contains('`') {
+            Some("has a backtick, which a shell runs as a command")
         } else if self.quote == Quote::None && self.text.contains('#') {
             Some("has a # that may start a comment")
+        } else if self.quote == Quote::None && self.text.contains(['"', '\'']) {
+            Some("has quotes inside, which a shell removes")
         } else {
             None
         }
@@ -227,6 +237,9 @@ impl Var {
         if self.quote == Quote::Single {
             return Ok(self.text.clone());
         }
+        if self.quote == Quote::Backtick {
+            return Err("runs a command, with backticks".into());
+        }
         if !visiting.insert(self.name.clone()) {
             return Err(format!("refers to itself through {}", self.name));
         }
@@ -248,6 +261,10 @@ impl Var {
                         }
                     }
                     rest = &tail[n.len_utf8()..];
+                }
+                ('`', _) => return Err("runs a command, with backticks".into()),
+                ('"' | '\'', _) if self.quote == Quote::None => {
+                    return Err("has quotes inside, which keyko does not resolve".into());
                 }
                 ('$', Some('(')) => return Err("runs a command, with $(...)".into()),
                 ('$', Some('{')) => {
@@ -289,6 +306,9 @@ fn resolve(
     visiting: &mut BTreeSet<String>,
 ) -> Result<Zeroizing<String>, String> {
     match (vars.iter().find(|v| v.name == name), default) {
+        (Some(v), _) if v.repeated => {
+            Err("refers to a variable that the file sets more than once".into())
+        }
         (Some(v), Some(d)) if v.is_empty() => Ok(Zeroizing::new(d.to_string())),
         (Some(v), _) => v.expand(vars, visiting),
         (None, Some(d)) => Ok(Zeroizing::new(d.to_string())),
@@ -309,7 +329,7 @@ mod tests {
 
     #[test]
     fn reads_what_every_tool_reads_alike() {
-        let text = "\u{feff}# comment\r\nA=1\r\n\n  export B = two words  # note\nC='it is $5 # \\n'\nD=\"x y\" # note\nE=\nF= # note\nG=a=b==\nH=`q`\nA=last\nI=$5\nJ=C:\\new\n";
+        let text = "\u{feff}# comment\r\nA=1\r\n\n  export B = two words  # note\nC='it is $5 # \\n'\nD=\"x y\" # note\nE=\nF= # note\nG=a=b==\nH='{\"a\": \"`\"}'\nA=last\nI=$5\nJ=C:\\new\n";
         for (name, value) in [
             ("A", "last"),
             ("B", "two words"),
@@ -318,7 +338,7 @@ mod tests {
             ("E", ""),
             ("F", ""),
             ("G", "a=b=="),
-            ("H", "q"),
+            ("H", "{\"a\": \"`\"}"),
             ("I", "$5"),
             ("J", "C:\\new"),
         ] {
@@ -357,6 +377,20 @@ mod tests {
             assert_eq!(read(text, name, Reading::Expand).unwrap(), value, "{name}");
         }
         assert!(read(text, "PASS", Reading::Expand).is_err());
+
+        // A shell would run, or take quotes away from, what other tools keep.
+        let text = "RUN=`echo hi`\nMID=a`id`b\nIN=\"a`id`\"\nQUOTES=foo\"bar\"baz\nJSON={'a':1}\n";
+        for (name, literal) in [
+            ("RUN", "echo hi"),
+            ("MID", "a`id`b"),
+            ("IN", "a`id`"),
+            ("QUOTES", "foo\"bar\"baz"),
+            ("JSON", "{'a':1}"),
+        ] {
+            assert!(read(text, name, Reading::Plain).is_err(), "{name}");
+            assert!(read(text, name, Reading::Expand).is_err(), "{name}");
+            assert_eq!(read(text, name, Reading::Literal).unwrap(), literal);
+        }
     }
 
     #[test]
@@ -365,6 +399,9 @@ mod tests {
             "A=1\nE=\nB=\"${A}-${E:-none}-${X:-y}-\\$A\"\nC=${D}\nD=$C\nR=$(id)\nS='$A'\nT=$S\n";
         assert_eq!(read(text, "B", Reading::Expand).unwrap(), "1-none-y-$A");
         assert_eq!(read(text, "T", Reading::Expand).unwrap(), "$A");
+        // B depends on which A comes before it.
+        let twice = read("A=one\nB=$A\nA=two\n", "B", Reading::Expand);
+        assert!(twice.unwrap_err().contains("more than once"));
         assert!(
             read(text, "C", Reading::Expand)
                 .unwrap_err()

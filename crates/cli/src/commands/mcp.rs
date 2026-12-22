@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 use super::import::Plan;
 use super::{Ctx, Operation, read, require_variable};
@@ -482,7 +483,7 @@ impl Server {
                 } else {
                     Keys::new(&ctx.project)
                 };
-                let value = zeroize::Zeroizing::new(super::random_hex(bytes as usize)?);
+                let value = Zeroizing::new(super::random_hex(bytes as usize)?);
                 ctx.set_value(&keys, &file, name, &value)?;
                 Ok(json!({ "set": name, "file": ctx.project.show(&file) }))
             }
@@ -824,15 +825,21 @@ impl Output {
 
 /// Output as the agent sees it: secret values replaced by their names, and only the end when long.
 fn shown(output: &str, secrets: &str, cut: bool) -> String {
-    let mut values: Vec<(&str, &str)> = dotenv::pairs(secrets)
-        .into_iter()
-        .filter(|(_, value)| value.len() >= HIDE_FROM)
-        .collect();
+    let mut values: Vec<(&str, Zeroizing<String>)> = Vec::new();
+    for (name, value) in dotenv::pairs(secrets) {
+        values.push((name, Zeroizing::new(value.to_string())));
+        if value.contains("\\n") {
+            // Programs turn it back into line breaks, as in a private key.
+            let lines = Zeroizing::new(value.replace("\\n", "\n"));
+            values.push((name, Zeroizing::new(lines.trim_end().to_string())));
+        }
+    }
+    values.retain(|(_, value)| value.len() >= HIDE_FROM);
     // A value may contain another.
     values.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
     let mut text = output.to_string();
     for (name, value) in values {
-        text = text.replace(value, &format!("[{name}]"));
+        text = text.replace(value.as_str(), &format!("[{name}]"));
     }
     let length = text.chars().count();
     if length <= RETURN && !cut {
@@ -853,6 +860,12 @@ mod tests {
             shown("t=abcdef u=https://abcdef@host p=3000\n", secrets, false),
             "t=[TOKEN] u=[URL] p=3000\n"
         );
+        // A private key, as stored and with its line breaks back.
+        let key = "KEY=--begin\\nabc=\\n--end\\n\n";
+        for output in ["--begin\\nabc=\\n--end\\n", "--begin\nabc=\n--end\n"] {
+            let text = shown(output, key, false);
+            assert!(text.starts_with("[KEY]") && !text.contains("abc"), "{text}");
+        }
         let long = format!("{}abcdef", "x".repeat(RETURN * 2));
         let text = shown(&long, secrets, false);
         assert!(text.starts_with("[... earlier output left out ...]\nxxx"));

@@ -35,13 +35,14 @@ A machine that needs secrets, such as a CI runner, gets its own key.
 
 ## Cloudflare Pages, Netlify, Vercel
 
-With `@pokedotdev/keyko` in your `devDependencies`, use this build command:
+With `@pokedotdev/keyko` in your `devDependencies`, use this build command in Cloudflare Pages:
 
 ```bash
 pnpm exec keyko run auto --optional -- npm run build
 ```
 
-- `auto` picks the file for the branch being built. It knows Cloudflare Pages and GitHub Actions; elsewhere, name the file, for example `preview/web`.
+- `auto` picks the file for the branch being built. It only knows the branch in Cloudflare Pages and GitHub Actions.
+- **In Netlify, Vercel and others, name the file instead of `auto`**, for example `production/web` for production builds and `preview/web` for the rest. There, `auto` can pick the wrong file.
 - `--optional` builds without keyko's values when that file does not exist.
 
 ### Without npm

@@ -10,7 +10,7 @@ pnpm exec keyko set dev DATABASE_URL      # ask for the value and encrypt it
 pnpm exec keyko run dev -- pnpm dev       # run a command with the values
 ```
 
-In Cloudflare Pages, Netlify or Vercel, use this build command:
+In Cloudflare Pages, use this build command. `auto` picks the file for the branch; in Netlify, Vercel and others, [name the file](https://github.com/pokedotdev/keyko/blob/main/docs/machines.md#cloudflare-pages-netlify-vercel) instead:
 
 ```bash
 pnpm exec keyko run auto --optional -- npm run build

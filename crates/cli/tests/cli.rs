@@ -2202,6 +2202,8 @@ struct Agent {
     next: u64,
     /// The questions keyko asked since the last look.
     questions: Vec<String>,
+    /// What happens while the next question waits for its answer.
+    meanwhile: Option<Box<dyn FnOnce()>>,
 }
 
 const QUESTIONS: &str = r#"{"elicitation":{"form":{},"url":{}}}"#;
@@ -2222,6 +2224,7 @@ impl Agent {
             child,
             next: 0,
             questions: Vec::new(),
+            meanwhile: None,
         };
         let capabilities: Value = serde_json::from_str(capabilities).unwrap();
         let hello = agent.request(
@@ -2256,6 +2259,9 @@ impl Agent {
             if message["method"] == "elicitation/create" {
                 let question = message["params"]["message"].as_str().unwrap();
                 self.questions.push(question.to_string());
+                if let Some(happens) = self.meanwhile.take() {
+                    happens();
+                }
                 // Longer than an agent that answers without showing it.
                 if answer["unseen"] != true {
                     std::thread::sleep(std::time::Duration::from_millis(250));
@@ -5302,6 +5308,40 @@ fn agents_import_after_asking_the_user() {
     let url = repo.value("production/api", "DATABASE_URL", &me).stdout;
     assert_eq!(url, "v-other");
 
+    // The yes was for what the question said: nothing is written when that changed.
+    std::fs::write(repo.path("b.env"), "RACE=v-mine\n").unwrap();
+    let race = json!({ "plan": [
+        { "from": "b.env", "to": "production/api", "overwrite": ["RACE"] },
+    ]});
+    repo.set_as("production/api", "RACE", "v-theirs", &me);
+    let (api, theirs) = (
+        repo.path("secrets/production/api.env"),
+        repo.read("secrets/production/api.env"),
+    );
+    assert!(
+        repo.run_env(&["unset", "production/api", "RACE"], "", &me)
+            .ok()
+    );
+    let late = theirs.clone();
+    agent.meanwhile = Some(Box::new(move || std::fs::write(api, late).unwrap()));
+    let (_, v) = agent.call("import", race, &accept());
+    assert_eq!(v["code"], "TARGET_CHANGED", "{v}");
+    assert!(agent.asked()[0].ends_with("\nNothing is replaced."));
+    assert_eq!(repo.read("secrets/production/api.env"), theirs);
+
+    // Another value in secrets/ is kept, and the one in the file is not to be deleted blindly.
+    std::fs::write(repo.path("b.env"), "RACE=v-mine\nMORE=v-more\n").unwrap();
+    let kept = json!({ "plan": [{ "from": "./b.env", "to": "production/api" }] });
+    let (ok, v) = agent.call("import", kept, &accept());
+    assert!(ok, "{v}");
+    let summary = v["summary"].as_str().unwrap();
+    assert!(
+        summary.contains(" b.env -> ") && summary.contains("another value: RACE in production/api"),
+        "{v}"
+    );
+    let next = v["next"].to_string();
+    assert!(next.contains("not imported: RACE in b.env (secrets/ keeps another value); before"));
+
     // Antigravity asked with its own card before calling.
     std::fs::write(repo.path("b.env"), "LATE=v-late\n").unwrap();
     let mut other = Agent::connect(&repo, "antigravity-client", QUESTIONS, &me);
@@ -5380,6 +5420,28 @@ fn import_stops_instead_of_guessing_losing_or_replacing() {
         &["bad.env:2"],
     );
 
+    // Links: the real file is named, and a link in secrets/ would hide the level.
+    let link = std::os::unix::fs::symlink::<&str, PathBuf>;
+    link("apps/api/.env.production", repo.path(".env.development")).unwrap();
+    let args = ["import", ".env.development", "--to", "dev", "--dry-run"];
+    let r = repo.run_env(&[&args[..], &["--literal", "PEM"]].concat(), "", &alice);
+    assert!(
+        r.ok()
+            && r.stderr
+                .contains("apps/api/.env.production -> secrets/dev.env"),
+        "{}",
+        r.all()
+    );
+    link("production", repo.path("secrets/x")).unwrap();
+    std::fs::write(repo.path("one.env"), "ONE=v-one\n").unwrap();
+    refused(
+        &["import", "one.env", "--to", "x/web"],
+        "",
+        "INVALID_TARGET",
+        &["symbolic link"],
+    );
+    std::fs::remove_file(repo.path("secrets/x")).unwrap();
+
     // From stdin, and existing values stay unless they are named.
     repo.set_as("dev", "PORT", "4000", &alice);
     repo.set_as("dev", "ONLY_HERE", "v-here", &alice);
@@ -5389,6 +5451,13 @@ fn import_stops_instead_of_guessing_losing_or_replacing() {
     assert!(!r.stderr.contains("rm "), "{}", r.stderr);
     assert_eq!(repo.value("dev", "PORT", &alice).stdout, "4000");
     assert_eq!(repo.value("dev", "NEW", &alice).stdout, "v-new");
+    std::fs::write(repo.path("one.env"), "PORT=3000\n").unwrap();
+    let r = repo.run_env(&["import", "one.env", "--to", "dev", "--yes"], "", &alice);
+    assert!(
+        r.ok() && r.stderr.contains("not imported: PORT in one.env"),
+        "{}",
+        r.all()
+    );
     let mut args = from_stdin.to_vec();
     args.extend(["--overwrite", "PORT"]);
     let r = repo.run_env(&args, "PORT=3000\n", &alice);
