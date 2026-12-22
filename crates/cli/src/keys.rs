@@ -1113,8 +1113,7 @@ impl<'a> Keys<'a> {
                     return Err(Error::new(
                         "NO_PERSONAL_KEY",
                         format!(
-                            "agents need the key server or a personal key for {}, \
-                             and this project has no key server; run: keyko join",
+                            "agents need a personal key for {}, and there is none; run: keyko join",
                             config.agents.levels_summary()
                         ),
                     )
@@ -1124,8 +1123,8 @@ impl<'a> Keys<'a> {
                     return Err(Error::new(
                         "NO_PERSONAL_KEY",
                         format!(
-                            "this project has no key server and there is no break-glass key at {}; \
-                             to open files with your own key, run: {}",
+                            "no key here opens these files, and there is no break-glass key at {}; \
+                             to open them with your own key, run: {}",
                             break_glass.display(),
                             self.project.join_hint()
                         ),

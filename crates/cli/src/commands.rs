@@ -2003,7 +2003,7 @@ impl Ctx {
             Error::new(
                 "NO_PERSONAL_KEY",
                 format!(
-                    "you have no key at {} and this project has no key server; run: {}",
+                    "you have no key at {}; run: {}",
                     personal_key_label(keys.agent),
                     self.project.join_hint()
                 ),
