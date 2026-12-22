@@ -27,7 +27,7 @@ The integration tests run the real binary in temporary git repositories, with te
 4. Tag it and push the tag:
 
    ```bash
-   git tag -m "keyko 0.6.1" v0.6.1 && git push origin v0.6.1
+   git tag -m "keyko 0.6.2" v0.6.2 && git push origin v0.6.2
    ```
 
 [`release.yml`](../.github/workflows/release.yml) then builds the binaries and publishes them to GitHub, crates.io and npm. A published version cannot be replaced.
