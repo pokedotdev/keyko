@@ -5240,7 +5240,8 @@ fn agents_import_after_asking_the_user() {
         let (_, v) = agent.call("import", bad, &accept());
         assert_eq!(v["code"], "PLAN_INVALID", "{v}");
     }
-    let outside = json!({ "plan": [{ "from": "/etc/hostname", "to": "dev" }] });
+    let outside_file = tempfile::NamedTempFile::new().unwrap();
+    let outside = json!({ "plan": [{ "from": outside_file.path(), "to": "dev" }] });
     let (_, v) = agent.call("import", outside, &accept());
     assert_eq!(v["code"], "SOURCE_INVALID", "{v}");
     let (ok, v) = agent.call("check_import", args.clone(), &decline());
@@ -5406,8 +5407,14 @@ fn import_stops_instead_of_guessing_losing_or_replacing() {
         "PLAN_INVALID",
         &["at line"],
     );
+    let outside_file = tempfile::NamedTempFile::new().unwrap();
     refused(
-        &["import", "/etc/hostname", "--to", "dev"],
+        &[
+            "import",
+            outside_file.path().to_str().unwrap(),
+            "--to",
+            "dev",
+        ],
         "",
         "SOURCE_INVALID",
         &["pipe it"],
