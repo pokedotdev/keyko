@@ -7,6 +7,8 @@
 
 ## From `.env` files
 
+Do you use a coding agent? [It can plan the migration for you](agents.md#import-env-files), without seeing a value.
+
 1. If the project does not use keyko yet, run `keyko init`.
 2. See what you have. keyko shows names, never values:
 

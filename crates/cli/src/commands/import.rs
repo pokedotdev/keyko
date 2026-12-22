@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::*;
+use crate::approval::printable;
 use crate::envfile::{self, Reading, Var};
 
 /// Directories that hold no `.env` files of the project itself.
@@ -32,6 +33,10 @@ const SKIPPED_DIRS: &[&str] = &[
 /// Larger files are not `.env` files.
 const MAX_SIZE: u64 = 1024 * 1024;
 
+/// What a question lists before it counts instead: agents show few lines of it.
+const SHOWN_MOVES: usize = 4;
+const SHOWN_NAMES: usize = 4;
+
 pub struct Options {
     pub file: Option<String>,
     pub entry: Entry,
@@ -43,8 +48,8 @@ pub struct Options {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Plan {
-    import: Vec<Entry>,
+pub struct Plan {
+    pub import: Vec<Entry>,
 }
 
 /// What to do with one file. Every list holds names as the file has them.
@@ -95,6 +100,8 @@ enum Change {
 
 struct Target {
     file: PathBuf,
+    /// As people name it, with its level when the name does not say it.
+    name: String,
     level: String,
     values: BTreeMap<String, Incoming>,
     changes: BTreeMap<String, Change>,
@@ -205,7 +212,7 @@ pub(super) fn import(cwd: &Path, options: Options) -> Result<()> {
     if !options.yes && !confirm(&format!("Import {}?", count(writes, "value")))? {
         return fail("nothing imported");
     }
-    let verified = ctx.apply_import(&prepared)?;
+    let verified = ctx.apply_import(&Keys::new(&ctx.project), &prepared)?;
     if json {
         crate::output::print_data(prepared.to_json(&ctx.project, true, Some(verified)));
         return Ok(());
@@ -264,7 +271,7 @@ fn read_plan() -> Result<Plan> {
 
 impl Plan {
     /// The command that runs this plan, to hand to the user.
-    fn command(&self) -> String {
+    pub(super) fn command(&self) -> String {
         let text = toml::to_string(self).expect("a plan encodes");
         let mut end = "PLAN".to_string();
         while text.lines().any(|l| l == end) {
@@ -400,62 +407,95 @@ pub(super) fn plain_env_files(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// `--scan`: what the project's `.env` files hold, without values. Works before `keyko init`.
-fn scan(cwd: &Path) -> Result<()> {
+/// A `.env` file of the project.
+struct Found {
+    name: String,
+    git: GitState,
+    example: bool,
+    vars: Result<Vec<Var>>,
+}
+
+/// The project's root and its `.env` files. Works before `keyko init`.
+fn find(cwd: &Path) -> (PathBuf, Vec<Found>) {
     let root = match Project::try_find(cwd) {
         Ok(Some(p)) => p.root,
         _ => git_in(cwd, &["rev-parse", "--show-toplevel"])
             .map(|out| PathBuf::from(out.trim()))
             .unwrap_or_else(|| cwd.to_path_buf()),
     };
-    let mut files = Vec::new();
-    for path in env_files(&root) {
-        let name = shown(&root, &path);
-        let example = path
-            .file_name()
-            .is_some_and(|n| is_example(&n.to_string_lossy()));
-        let vars = load(&path, &name);
-        files.push((git_state(&root, &name), name, example, vars));
-    }
+    let files = env_files(&root)
+        .into_iter()
+        .map(|path| {
+            let name = shown(&root, &path);
+            Found {
+                git: git_state(&root, &name),
+                example: path
+                    .file_name()
+                    .is_some_and(|n| is_example(&n.to_string_lossy())),
+                vars: load(&path, &name),
+                name,
+            }
+        })
+        .collect();
+    (root, files)
+}
 
-    // Names that share a value, so whoever plans sees what is reused.
+/// Names that share a value, so whoever plans sees what is reused.
+fn repeated(files: &[Found]) -> Vec<Vec<(&str, &Var)>> {
     let mut same: Vec<Vec<(&str, &Var)>> = Vec::new();
-    for (_, file, example, vars) in &files {
-        for var in vars.iter().flatten().filter(|_| !example) {
+    for file in files.iter().filter(|f| !f.example) {
+        for var in file.vars.iter().flatten() {
             match same.iter_mut().find(|g| g[0].1.same_secret(var)) {
-                Some(group) => group.push((file, var)),
-                None => same.push(vec![(file, var)]),
+                Some(group) => group.push((&file.name, var)),
+                None => same.push(vec![(&file.name, var)]),
             }
         }
     }
     same.retain(|g| g.len() > 1);
+    same
+}
 
-    if crate::output::json() {
-        crate::output::print_data(json!({
-            "files": files.iter().map(|(git, file, example, vars)| json!({
-                "path": file,
-                "example": example,
-                "git": git.code(),
-                "error": vars.as_ref().err().map(|e| &e.message),
-                "variables": vars.iter().flatten().map(|v| json!({
-                    "name": v.name,
-                    "line": v.line,
-                    "empty": v.is_empty(),
-                    "unclear": v.unclear(),
-                    "looks_live": v.looks_live(),
-                })).collect::<Vec<_>>(),
+/// What a scan finds, as JSON. Never values.
+pub(super) fn scan_data(cwd: &Path) -> Value {
+    let (_, files) = find(cwd);
+    json!({
+        "files": files.iter().map(|f| json!({
+            "path": f.name,
+            "example": f.example,
+            "git": f.git.code(),
+            "error": f.vars.as_ref().err().map(|e| &e.message),
+            "variables": f.vars.iter().flatten().map(|v| json!({
+                "name": v.name,
+                "line": v.line,
+                "empty": v.is_empty(),
+                "unclear": v.unclear(),
+                "looks_live": v.looks_live(),
             })).collect::<Vec<_>>(),
-            "same_value": same.iter().map(|g| g.iter().map(|(file, v)| json!({
-                "file": file, "name": v.name,
-            })).collect::<Vec<_>>()).collect::<Vec<_>>(),
-        }));
+        })).collect::<Vec<_>>(),
+        "same_value": repeated(&files).iter().map(|g| g.iter().map(|(file, v)| json!({
+            "file": file, "name": v.name,
+        })).collect::<Vec<_>>()).collect::<Vec<_>>(),
+    })
+}
+
+/// `--scan`: what the project's `.env` files hold, without values.
+fn scan(cwd: &Path) -> Result<()> {
+    if crate::output::json() {
+        crate::output::print_data(scan_data(cwd));
         return Ok(());
     }
+    let (root, files) = find(cwd);
     if files.is_empty() {
         println!("No .env files in {}.", root.display());
         return Ok(());
     }
-    for (git, file, example, vars) in &files {
+    for Found {
+        name: file,
+        git,
+        example,
+        vars,
+    } in &files
+    {
         let mut notes = Vec::new();
         if *example {
             notes.push("example");
@@ -495,7 +535,7 @@ fn scan(cwd: &Path) -> Result<()> {
             }
         }
     }
-    for group in &same {
+    for group in repeated(&files) {
         println!(
             "same value: {}",
             group
@@ -515,6 +555,67 @@ fn row(label: &str, names: &[String]) {
 }
 
 impl Ctx {
+    /// Imports for an agent once `ask` returns, or only says what would change without it. The
+    /// question shows where every value goes, since that decides who can open it.
+    pub(super) fn import_for_agent(
+        &self,
+        plan: &Plan,
+        ask: Option<&dyn Fn(String) -> Result<()>>,
+    ) -> Result<Value> {
+        if plan.import.is_empty() {
+            return fail_code("PLAN_INVALID", "the plan imports nothing");
+        }
+        let mut prepared = self.prepare_import(plan, None)?;
+        let report = |p: &Prepared, verb: &str, verified: Option<bool>| {
+            let mut data = p.to_json(&self.project, verified.is_some(), verified);
+            data["summary"] = json!(if p.writes() == 0 {
+                format!("Nothing to import. {}", p.notes())
+            } else {
+                format!("{verb} {}: {}. {}", p.amount(), p.moves(), p.notes())
+            });
+            data
+        };
+        let Some(ask) = ask.filter(|_| prepared.writes() > 0) else {
+            return Ok(report(&prepared, "Would import", None));
+        };
+        let levels_of = |targets: &mut dyn Iterator<Item = &Target>| -> BTreeSet<String> {
+            targets.map(|t| t.level.clone()).collect()
+        };
+        let agents = &self.config().agents;
+        let needs_user = prepared.targets.iter().any(|t| {
+            !agents.allows_level(&t.level) || t.changes.values().any(|c| *c == Change::Present)
+        });
+        let keys = if needs_user && !crate::keys::key_in_environment() {
+            let keys = Keys::approved(&self.project, levels_of(&mut prepared.targets.iter()));
+            // New files need no key; the others have to open.
+            keys.can_open(&levels_of(
+                &mut prepared.targets.iter().filter(|t| t.file.is_file()),
+            ))?;
+            keys
+        } else {
+            Keys::new(&self.project)
+        };
+        ask(format!(
+            "Import {} into the secrets of {}?\n{}\n{}",
+            prepared.amount(),
+            printable(&self.config().project),
+            prepared.moves(),
+            prepared.notes()
+        ))?;
+        for target in &mut prepared.targets {
+            self.compare(&keys, target, true)?;
+        }
+        if prepared.writes() == 0 {
+            return Ok(report(&prepared, "", None));
+        }
+        let verified = self.apply_import(&keys, &prepared)?;
+        let mut data = report(&prepared, "Imported", Some(verified));
+        let mut next = prepared.leftovers(&self.project.root, &self.project.root);
+        next.push("run keyko check, and commit secrets/".into());
+        data["next"] = json!(next);
+        Ok(data)
+    }
+
     /// Reads the files and works out every change, without writing. Reports every problem of the
     /// plan at once.
     fn prepare_import(&self, plan: &Plan, piped: Option<&Zeroizing<String>>) -> Result<Prepared> {
@@ -565,8 +666,14 @@ impl Ctx {
                 .config()
                 .level_of(&self.project.rel(&file))?
                 .to_string();
+            let rel = self.project.rel(&file);
+            let mut name = rel.strip_suffix(".env").unwrap_or(&rel).to_string();
+            if name.split('/').next() != Some(level.as_str()) {
+                name.push_str(&format!(", level {level}"));
+            }
             let target = targets.entry(file.clone()).or_insert_with(|| Target {
                 file,
+                name,
                 level,
                 values: BTreeMap::new(),
                 changes: BTreeMap::new(),
@@ -649,8 +756,9 @@ impl Ctx {
         }
 
         let mut targets: Vec<Target> = targets.into_values().collect();
+        let keys = Keys::new(&self.project);
         for target in &mut targets {
-            self.compare(target)?;
+            self.compare(&keys, target, !crate::keys::is_agent())?;
         }
         let sources = files
             .iter()
@@ -691,18 +799,18 @@ impl Ctx {
         })
     }
 
-    /// Fills in what changes in a target, by comparing with what it has.
-    fn compare(&self, target: &mut Target) -> Result<()> {
+    /// Fills in what changes in a target, by comparing with what it has. When it `must` not, keys
+    /// that do not open it leave its names as `Present`.
+    fn compare(&self, keys: &Keys, target: &mut Target, must: bool) -> Result<()> {
         self.ensure_file_pq(&target.file)?;
         let mut names = Vec::new();
         let mut have = None;
         if target.file.is_file() {
             names = dotenv::names(&read(&target.file)?);
-            let closed = crate::keys::is_agent()
-                && !crate::keys::key_in_environment()
-                && !self.config().agents.allows_level(&target.level);
-            if !closed && target.values.keys().any(|n| names.contains(n)) {
-                have = Some(self.decrypt(&Keys::new(&self.project), &target.file)?);
+            if target.values.keys().any(|n| names.contains(n))
+                && (must || self.key_for(keys, &target.file).is_ok())
+            {
+                have = Some(self.decrypt(keys, &target.file)?);
             }
         }
         for (name, incoming) in &target.values {
@@ -723,12 +831,11 @@ impl Ctx {
 
     /// Writes every target, or none. Each is encrypted and opened again before the first write.
     /// False when a level could not be opened to check it.
-    fn apply_import(&self, prepared: &Prepared) -> Result<bool> {
+    fn apply_import(&self, keys: &Keys, prepared: &Prepared) -> Result<bool> {
         self.project.write_sops_yaml()?;
         let sops = self.sops()?;
         let staging =
             tempfile::tempdir().map_err(|e| format!("cannot create a temporary directory: {e}"))?;
-        let keys = Keys::new(&self.project);
         let mut verified = true;
         let mut staged: Vec<(&Target, String, Option<String>)> = Vec::new();
         for (i, target) in prepared.targets.iter().enumerate() {
@@ -745,7 +852,7 @@ impl Ctx {
             let before = if target.file.is_file() {
                 let before = read(&target.file)?;
                 write(&copy, &before)?;
-                let key = self.key_for(&keys, &target.file)?;
+                let key = self.key_for(keys, &target.file)?;
                 for (name, incoming) in &writes {
                     let value = Zeroizing::new(
                         serde_json::to_string(incoming.value.as_str()).expect("a string encodes"),
@@ -777,7 +884,7 @@ impl Ctx {
                 None
             };
             let show = self.project.show(&target.file);
-            match self.key_for(&keys, &target.file) {
+            match self.key_for(keys, &target.file) {
                 Ok(key) => {
                     let text = sops.decrypt(&key, &copy)?;
                     let wrong = writes.iter().find(|(name, incoming)| {
@@ -821,7 +928,27 @@ fn bullets(title: &str, items: &[String]) -> String {
     format!("{title}:\n  - {}", items.join("\n  - "))
 }
 
+/// The first names of a list, and how many more there are.
+fn few(names: &[String]) -> String {
+    match names.len().checked_sub(SHOWN_NAMES) {
+        Some(more @ 1..) => format!("{} and {more} more", names[..SHOWN_NAMES].join(", ")),
+        _ => names.join(", "),
+    }
+}
+
 impl Target {
+    /// What would be written, or may be when it could not be compared.
+    fn writes(&self) -> impl Iterator<Item = &Incoming> {
+        self.values
+            .iter()
+            .filter(|(name, incoming)| match self.changes[*name] {
+                Change::Added | Change::Replaced => true,
+                Change::Present => incoming.overwrite,
+                Change::Same | Change::Kept => false,
+            })
+            .map(|(_, incoming)| incoming)
+    }
+
     /// `NAME`, or `NEW (from OLD)`, of the names with a change.
     fn names(&self, change: Change) -> Vec<String> {
         self.values
@@ -846,13 +973,82 @@ impl Target {
 }
 
 impl Prepared {
-    /// How many values would be written.
+    /// How many values would be written, as far as whoever compared them could see.
     fn writes(&self) -> usize {
-        self.targets
+        self.targets.iter().map(|t| t.writes().count()).sum()
+    }
+
+    fn amount(&self) -> String {
+        count(self.writes(), "value")
+    }
+
+    /// Where the values go, in one line: `.env -> dev (12), api.env -> production/api (8)`.
+    fn moves(&self) -> String {
+        let mut moves: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+        for t in &self.targets {
+            for incoming in t.writes() {
+                *moves.entry((&t.name, &incoming.from)).or_default() += 1;
+            }
+        }
+        let text: Vec<String> = if moves.len() <= SHOWN_MOVES {
+            moves
+                .iter()
+                .map(|((to, from), n)| format!("{} -> {} ({n})", printable(from), printable(to)))
+                .collect()
+        } else {
+            // Too many to read: what matters is who will open them.
+            let mut levels: BTreeMap<&str, (BTreeSet<&str>, usize)> = BTreeMap::new();
+            for t in &self.targets {
+                for incoming in t.writes() {
+                    let (files, n) = levels.entry(&t.level).or_default();
+                    files.insert(&incoming.from);
+                    *n += 1;
+                }
+            }
+            levels
+                .iter()
+                .map(|(level, (files, n))| {
+                    format!("{} -> level {level} ({n})", count(files.len(), "file"))
+                })
+                .collect()
+        };
+        text.join(", ")
+    }
+
+    /// What else to know before saying yes, in one line.
+    fn notes(&self) -> String {
+        let in_targets = |wanted: &dyn Fn(&Incoming, Change) -> bool| -> Vec<String> {
+            self.targets
+                .iter()
+                .flat_map(|t| {
+                    t.values
+                        .iter()
+                        .filter(|(n, i)| wanted(i, t.changes[*n]))
+                        .map(|(n, _)| format!("{n} in {}", printable(&t.name)))
+                })
+                .collect()
+        };
+        let replaced =
+            in_targets(&|i, c| c == Change::Replaced || (c == Change::Present && i.overwrite));
+        let kept = in_targets(&|i, c| c == Change::Kept || (c == Change::Present && !i.overwrite));
+        let mut left: Vec<String> = self
+            .sources
             .iter()
-            .flat_map(|t| t.changes.values())
-            .filter(|c| matches!(c, Change::Added | Change::Replaced))
-            .count()
+            .flat_map(|s| s.skipped.iter().map(|n| printable(n)))
+            .collect();
+        left.extend(self.left.iter().map(|f| printable(f)));
+        let mut notes = vec![if replaced.is_empty() {
+            "Nothing is replaced.".to_string()
+        } else {
+            format!("Replaces {}.", few(&replaced))
+        }];
+        if !kept.is_empty() {
+            notes.push(format!("Already there, not changed: {}.", few(&kept)));
+        }
+        if !left.is_empty() {
+            notes.push(format!("Left out: {}.", few(&left)));
+        }
+        notes.join(" ")
     }
 
     fn describe(&self, project: &Project) -> String {
@@ -897,8 +1093,15 @@ impl Prepared {
         out
     }
 
-    /// What to do with the files that still have the values.
     fn advise(&self, cwd: &Path, root: &Path) {
+        for step in self.leftovers(cwd, root) {
+            info(&step);
+        }
+    }
+
+    /// What to do with the files that still have the values.
+    fn leftovers(&self, cwd: &Path, root: &Path) -> Vec<String> {
+        let mut steps = Vec::new();
         let files: Vec<&Source> = self.sources.iter().filter(|s| s.name != "-").collect();
         let committed: Vec<&str> = files
             .iter()
@@ -906,13 +1109,13 @@ impl Prepared {
             .map(|s| s.name.as_str())
             .collect();
         if !committed.is_empty() {
-            info(&format!(
+            steps.push(format!(
                 "{} was committed to git, so its values stay in the history: rotate them",
                 committed.join(", ")
             ));
         }
         if !files.is_empty() {
-            info(&format!(
+            steps.push(format!(
                 "the values are still in plain text; when everything works, delete them: rm {}",
                 files
                     .iter()
@@ -927,6 +1130,7 @@ impl Prepared {
                     .join(" ")
             ));
         }
+        steps
     }
 
     fn to_json(&self, project: &Project, applied: bool, verified: Option<bool>) -> Value {

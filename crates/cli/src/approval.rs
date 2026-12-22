@@ -69,7 +69,7 @@ fn shorten(text: &str) -> String {
 
 /// Escapes what could forge or reorder the question's lines: control, bidirectional, invisible and
 /// unusual space characters, and the spaces that would push text to a line of its own.
-fn printable(text: &str) -> String {
+pub fn printable(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut spaces = 0;
     for c in text.chars() {

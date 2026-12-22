@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
+use super::import::Plan;
 use super::{Ctx, Operation, read, require_variable};
 use crate::approval::{Approver, Kind, Request, question};
 use crate::config::{AgentCapability, Project};
@@ -39,7 +40,11 @@ const INSTRUCTIONS: &str = "keyko opens this project's encrypted secrets. Use `r
 that need them, and `names` to see which exist; values are never shown. When a level needs the \
 user's permission, keyko asks them here: say first why you need it, and do not retry after a no. \
 Errors have a `code`, and an `action` to hand to the user verbatim. Long-running commands, such as \
-a development server, belong in the terminal: `keyko run dev -- ...`.";
+a development server, belong in the terminal: `keyko run dev -- ...`. To move `.env` files into \
+keyko, never open them: use `scan_env_files`, read the code to plan where each goes, try the plan \
+with `check_import`, and then call `import`, which asks the user. Decide what you can by yourself. \
+Ask only when a mistake would give access to more people or lose a value. What you tell the user \
+reads best short and plain: the result first, then the next step.";
 
 pub(super) fn serve(cwd: PathBuf) -> Result<()> {
     if std::io::stdin().is_terminal() {
@@ -248,6 +253,27 @@ impl Server {
             "description": "A secrets file: `dev`, `<env>/<file>` such as `production/api`, or `auto` for the current branch's.",
         });
         let name = json!({ "type": "string", "description": "The variable's name." });
+        let names = |what: &str| json!({ "type": "array", "items": { "type": "string" }, "description": what });
+        let plan = json!({
+            "type": "array", "minItems": 1,
+            "description": "One item per file and target. Every name with a value must be imported or skipped. Lists hold names as the file has them.",
+            "items": {
+                "type": "object", "required": ["from", "to"], "additionalProperties": false,
+                "properties": {
+                    "from": { "type": "string", "description": "The `.env` file, from the project's root." },
+                    "to": target,
+                    "only": names("Import only these."),
+                    "skip": names("Leave these out."),
+                    "rename": {
+                        "type": "object", "additionalProperties": { "type": "string" },
+                        "description": "New names, by their name in the file.",
+                    },
+                    "literal": names("Unclear values to keep exactly as written."),
+                    "expand": names("Unclear values where $NAME and backslashes are resolved, as a shell does."),
+                    "overwrite": names("Replace these if secrets/ has another value; otherwise it keeps its own."),
+                },
+            },
+        });
         let tool =
             |name: &str, description: &str, hints: Value, props: Value, required: &[&str]| {
                 let mut props = props;
@@ -282,7 +308,7 @@ impl Server {
             tool(
                 "names",
                 "The names of the variables in a secrets file. Never values; needs no key.",
-                reads,
+                reads.clone(),
                 json!({ "target": target }),
                 &["target"],
             ),
@@ -298,6 +324,27 @@ impl Server {
                     },
                 }),
                 &["target", "command"],
+            ),
+            tool(
+                "scan_env_files",
+                "What the project's `.env` files hold: names, which ones are empty, repeated, unclear or look like production keys, and whether git has the file. Never values. Works before the project uses keyko.",
+                reads.clone(),
+                json!({}),
+                &[],
+            ),
+            tool(
+                "check_import",
+                "Says what `import` would do with a plan, and every mistake in it. Changes nothing.",
+                reads.clone(),
+                json!({ "plan": plan }),
+                &["plan"],
+            ),
+            tool(
+                "import",
+                "Moves values from `.env` files into secrets/, all or nothing, without showing them. It always asks the user, so try the plan with check_import first. The `.env` files stay as they are.",
+                changes.clone(),
+                json!({ "plan": plan }),
+                &["plan"],
             ),
             tool(
                 "set_random",
@@ -375,17 +422,21 @@ impl Server {
         // Targets may be paths, relative to it.
         std::env::set_current_dir(&directory)
             .map_err(|e| format!("cannot open {}: {e}", directory.display()))?;
+        if name == "scan_env_files" {
+            return Ok(super::import::scan_data(&directory));
+        }
         if name == "status" {
             let client = lock(&self.client).clone();
             let mut status = super::doctor::data(&directory, client.can_ask());
             status["allowed_by_the_user"] = json!(self.allowed(&directory));
             return Ok(status);
         }
+        let asker = Rc::new(Asker {
+            server: self.clone(),
+            request: request.to_string(),
+        });
         let ctx = Ctx {
-            approver: Some(Rc::new(Asker {
-                server: self.clone(),
-                request: request.to_string(),
-            })),
+            approver: Some(asker.clone()),
             ..Ctx::new(Project::find(&directory)?)
         };
         let as_command = |parts: &[&str]| {
@@ -454,6 +505,22 @@ impl Server {
                     "saved": !dry_run && !changes.is_empty(),
                     "deploying": deploy && !dry_run,
                 }))
+            }
+            "check_import" | "import" => {
+                let plan = Plan {
+                    import: serde_json::from_value(args["plan"].clone()).map_err(|e| {
+                        Error::new("PLAN_INVALID", format!("the plan is not valid: {e}"))
+                    })?,
+                };
+                set_this_command(plan.command());
+                let ask = |question: String| {
+                    // Reaching this means the user accepted the call in the agent's own card.
+                    if lock(&self.client).asks_per_tool() {
+                        return Ok(());
+                    }
+                    asker.ask("this import", &question, json!({})).map(|_| ())
+                };
+                ctx.import_for_agent(&plan, (name == "import").then_some(&ask))
             }
             _ => {
                 let found = permission_tools(&ctx.project)
@@ -591,18 +658,7 @@ impl Approver for Asker {
             return Ok(());
         }
         let what = format!("{} secrets", wanted.levels.join(", "));
-        let refused = |why: &str| {
-            Err(Error::new(
-                "AGENT_REFUSED",
-                format!(
-                    "agents need the user's permission for {what}, and {why}; ask the user to run it: {}",
-                    this_command()
-                ),
-            )
-            .with_action(this_command()))
-        };
-        let client = lock(&server.client).clone();
-        if client.asks_per_tool() {
+        if lock(&server.client).asks_per_tool() {
             let suffix = match wanted.kind {
                 Kind::Secrets => "",
                 Kind::Sync => "_sync",
@@ -620,10 +676,33 @@ impl Approver for Asker {
                 ),
             );
         }
-        if !client.questions {
+        // Accepting with nothing filled in is the usual answer, so nothing is required.
+        let once = json!({ "only_once": { "type": "boolean", "title": "Only this command" } });
+        if self.ask(&what, &question(wanted), once)?["only_once"] != true {
+            server.permit(permissions);
+        }
+        Ok(())
+    }
+}
+
+impl Asker {
+    /// Shows a question and waits for a yes, with what the user filled in. An error says why there
+    /// is none, and what to do for `what` they would allow.
+    fn ask(&self, what: &str, question: &str, fields: Value) -> Result<Value> {
+        let server = &self.server;
+        let refused = |why: &str| {
+            Err(Error::new(
+                "AGENT_REFUSED",
+                format!(
+                    "agents need the user's permission for {what}, and {why}; ask the user to run it: {}",
+                    this_command()
+                ),
+            )
+            .with_action(this_command()))
+        };
+        if !lock(&server.client).questions {
             return refused("this agent cannot show them keyko's question");
         }
-
         let (sender, answer) = channel();
         let id = {
             let mut state = lock(&server.state);
@@ -641,14 +720,8 @@ impl Approver for Asker {
         send(&json!({
             "jsonrpc": "2.0", "id": id, "method": "elicitation/create",
             "params": {
-                "message": question(wanted),
-                // Accepting with nothing filled in is the usual answer, so nothing is required.
-                "requestedSchema": {
-                    "type": "object",
-                    "properties": {
-                        "only_once": { "type": "boolean", "title": "Only this command" },
-                    },
-                },
+                "message": question,
+                "requestedSchema": { "type": "object", "properties": fields },
             },
         }));
         let Ok(answer) = answer.recv() else {
@@ -661,10 +734,7 @@ impl Approver for Asker {
             ));
         }
         if answer["result"]["action"] == "accept" {
-            if answer["result"]["content"]["only_once"] != true {
-                server.permit(permissions);
-            }
-            return Ok(());
+            return Ok(answer["result"]["content"].clone());
         }
         if start.elapsed() < UNSEEN {
             return refused("this agent turned keyko's question down without showing it");
