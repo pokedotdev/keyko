@@ -9,6 +9,10 @@ session". Approving from a phone was not asked for; without a desktop the reques
 
 The user also wants little friction: agents run frontier models with auto modes that judge safety.
 
-How to apply: leave allowed levels to the agent's own mode, and open keyko's window (opt-in, no
-background service) only for the other levels. Prefer the agent's standard permission rules over
+The question must appear in the agent's own interface: the user rejected a desktop window ("no quiero
+contaminar la interfaz del sistema") and uses agents through T3 Code on the web, possibly from another
+computer.
+
+How to apply: leave allowed levels to the agent's own mode, and ask only for the others, through
+`keyko mcp`, with as few steps as possible. Prefer the agent's standard permission rules over
 keyko options: the user chose them over a keyko bypass flag, which is deferred, not rejected.

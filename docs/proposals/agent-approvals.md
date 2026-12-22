@@ -1,24 +1,19 @@
 # Proposal: agent approvals
 
-Status: draft, for 0.6.1. A prototype proved the main path; nothing is implemented yet.
+Status: implemented in #12, for 0.6.1. The first design used a window of the desktop; it changed before
+release (see [Alternatives considered](#alternatives-considered)).
 
 ## Goal
 
-When a coding agent needs something it may not open, ask the person in a window instead of handing
-them a command to copy. It must work the same in Claude Code, Codex and Antigravity, need no
-background service, and change nothing for anyone who does not turn it on.
+When a coding agent needs something it may not open, ask the person **inside the agent's own
+interface** instead of handing them a command to copy. It must work in Claude Code, Codex and
+Antigravity, need no background service, and change nothing for anyone who does not connect it.
 
 This stays a guardrail, not a boundary (see [Limits](#limits)).
 
 ## User experience
 
-Turn it on once, in your own `~/.config/keyko/config.toml`:
-
-```toml
-agent_approvals = true
-```
-
-Add keyko to your agent once:
+Add keyko to your agent once. There is nothing else to turn on:
 
 ```bash
 claude mcp add keyko -- keyko mcp
@@ -26,23 +21,16 @@ codex mcp add keyko -- keyko mcp
 agy mcp add keyko keyko mcp
 ```
 
-The levels in `[agents].levels` never open a window. When the agent asks for any other:
+The levels in `[agents].levels` never ask. When the agent asks for any other, its interface shows:
 
 ```text
-An agent asks for access
+Let the agent use production secrets of storefront in any command until it closes?
+Runs: ./deploy.sh
+File: secrets/production/api.env
 
-Project:  storefront
-Level:    production
-File:     production/api
-Command:  ./deploy.sh
-
-"Allow for this session" covers any command, set and unset
-with every production file, until the agent closes.
-
-[Deny]   [Allow once]   [Allow for this session]
+[ ] Only this command
+Accept   Decline
 ```
-
-No answer in 60 seconds, or closing the window, means no.
 
 ## Who decides
 
@@ -50,16 +38,15 @@ No answer in 60 seconds, or closing the window, means no.
 | --- | --- |
 | `status`, `names` | Nobody: no secret is opened |
 | `run`, `set`, `unset` on a level in `[agents].levels` | The agent's own mode (its rules, its reviewer, or its prompt) |
-| `run`, `set`, `unset` on any other level | The person, in the window |
-| `sync`, without `dokploy` in `[agents].allow`, or on any other level | The person, in the window |
+| `run`, `set`, `unset` on any other level | The person, in the agent's interface |
+| `sync`, without `dokploy` in `[agents].allow`, or on any other level | The person, in the agent's interface |
 | Recovery codes, personal key management, `join --key-cmd`, `edit`, the break-glass key | Never approvable |
 
-- The same rules apply through MCP and through the CLI in agent mode.
-- **Off, or no desktop** (SSH, CI, a sandbox): what would open a window is refused with the command
-  for the user, as today.
+- **From the terminal, in agent mode,** what would ask is refused with the command for the user, as
+  before. A process per command has nobody to ask and no session to remember.
 - `people`, `rotate-level`, `keygen --level` and hooks keep depending on `[agents].allow`.
 - keyko checks first what a click cannot fix: a missing file, or a level the person does not have.
-  Those fail with today's errors and no window.
+  Those fail with their usual errors and no question.
 
 ### Two layers, without asking twice
 
@@ -72,13 +59,16 @@ sandboxes on, it had network access and could write to the home directory. So th
 annotated as destructive and open-world, which is what makes agents review it, and the docs do not
 suggest allowing it permanently where the agent has a reviewer.
 
-Antigravity asks for every MCP tool by default and documents no reviewer. There, the standard answer is
-its own rule, once, in `~/.gemini/antigravity-cli/settings.json`; the window still guards the other
-levels:
+### Antigravity
 
-```json
-{ "permissions": { "allow": ["mcp(keyko/*)"] } }
-```
+Antigravity says it supports MCP questions, but cancels them without showing them. It does ask before
+each MCP tool, so there keyko offers a tool for each closed level: `allow_production`, and
+`allow_production_sync` in projects with Dokploy. `run` answers `APPROVAL_REQUIRED` and names the tool;
+the agent calls it, and Antigravity's own card is the question. Other agents do not get these tools,
+because they might run them without asking.
+
+The user can allow the other tools once, in `~/.gemini/antigravity-cli/settings.json`, and be asked only
+for levels.
 
 ## The session
 
@@ -89,7 +79,6 @@ levels:
   forge or clean up.
 - It ends when the agent closes the server, or after 1 hour without use. The hour uses wall-clock
   time, so it also passes while a laptop sleeps.
-- The CLI has no session: each command is a new process, hence only "Allow once".
 - There is no "always allow". That is `[agents].levels`, which is written in the project and
   reviewed in git.
 
@@ -101,7 +90,7 @@ Commands it starts get `KEYKO_AGENT=1`, so a nested `keyko` is in agent mode too
 
 | Tool | Input | Result |
 | --- | --- | --- |
-| `status` | | What `doctor --json` reports |
+| `status` | | What `doctor --json` reports, and the levels the user allowed |
 | `names` | `target` | Key names, never values |
 | `run` | `target`, `command` (list of arguments) | Exit code and output |
 | `set_random` | `target`, `name`, `bytes` | Done; the value is never returned |
@@ -114,17 +103,17 @@ Commands it starts get `KEYKO_AGENT=1`, so a nested `keyko` is in agent mode too
 - Errors carry the same `code`, `message` and `action` as `--json`.
 - Long-running commands, such as a development server, belong in the CLI.
 
-## The window
+## The question
 
-- macOS: `osascript`. Linux: `zenity`, or else `kdialog`. No new dependencies.
-- Deny has the focus, so a key pressed while typing elsewhere does not approve.
-- Text from the agent is shown as plain text, with control and bidirectional characters escaped.
-  A command too long to show in full says how many characters are hidden.
+- It is an MCP elicitation. Nothing in its form is required, so accepting takes one step, also in
+  apps that only show Approve and Decline.
+- It has three lines, with the action in the second: Claude Code shows three and folds the rest.
+- Text from the agent has control, bidirectional and invisible characters escaped. A command too long
+  to show in full says how many characters are hidden.
 - `set` shows the variable's name, never a value.
-- Codex does not pass `DISPLAY` or `WAYLAND_DISPLAY` to MCP servers. When they are missing, keyko
-  looks for the Wayland socket in the user's runtime directory.
-- keyko enforces the 60 seconds and closes the window if the agent cancels the request. It shows
-  one window at a time.
+- keyko asks one question at a time, and withdraws it if the agent cancels the request.
+- A refusal faster than any person (200 ms) means the agent did not show it. The agent then gets the
+  command for the user.
 
 ## Which key opens an approved file
 
@@ -134,33 +123,32 @@ still refused, because there is no terminal to type it in. No private key is kep
 
 ## Errors
 
-New codes: `APPROVAL_DENIED` and `APPROVAL_TIMEOUT`, both telling the agent not to retry. Without a
-desktop the code stays `AGENT_REFUSED`, and the message says why there was no window.
+New codes: `APPROVAL_DENIED`, which tells the agent not to retry, and `APPROVAL_REQUIRED`, for
+Antigravity. When the agent cannot ask, the code stays `AGENT_REFUSED`, with the command for the user.
 
 ## Compatibility
 
-- Off by default, and nothing changes in `secrets/config.toml`: teammates on older versions are not
-  affected.
-- On your machine, keyko 0.6.0 and older reject a user config with `agent_approvals`. Remove the line
-  before downgrading.
+Nothing changes in `secrets/config.toml` or in the user's config, so neither teammates on older versions
+nor a downgrade are affected.
 
 ## Limits
 
 - An agent with your shell can still unset the variables that identify it, or edit the config. For a
   boundary, give the agent a key of its own that only opens `dev`.
 - "Allow for this session" trusts the agent with any command on that level, and a command can print
-  or send the values it gets. The same is true of the levels in `[agents].levels`, with no window.
-- The window appears on the machine that runs the agent. From a phone, nobody sees it and it is
-  refused.
+  or send the values it gets. The same is true of the levels in `[agents].levels`, with no question.
+- keyko trusts the agent's answer. One set to never ask may refuse or accept for the user: Codex in
+  full access is reported to refuse
+  ([codex#19554](https://github.com/openai/codex/issues/19554)), and T3 Code's source accepts for
+  Codex in full access.
 - An app that shares one server process between conversations shares its grants too.
 
 ## Alternatives considered
 
-- **Questions through MCP (elicitation).** Codex in full access declines them without showing them
-  ([codex#19554](https://github.com/openai/codex/issues/19554)), and Antigravity does not forward
-  them to other apps
-  ([antigravity-cli#2250](https://github.com/google-antigravity/antigravity-cli/issues/2250)).
-- **Each agent's permission rules.** Three formats, and keyko cannot know whether anyone was asked.
+- **A window of the desktop** (`zenity`, `kdialog`, `osascript`). It worked in the three agents, and was
+  the first implementation. Dropped because it interrupts the desktop for something that belongs in the
+  agent, needs more tools, and appears on the wrong computer when the agent is used through the web.
+- **Only each agent's permission rules.** Three formats, and they do not know about levels.
 - **Allow for 15 minutes.** Interrupts long tasks, stays open after short ones, and would need a file
   to work across processes.
 - **A bypass of our own** (`keyko mcp --bypass LEVELS`, per agent). The agent's own rule and
@@ -170,35 +158,20 @@ desktop the code stays `AGENT_REFUSED`, and the message says why there was no wi
 - **Asking on every `run` through MCP.** Repeats the agent's own review.
 - **A background service.** Something else to install and keep running, for no gain here.
 
-## What the prototype showed
+## What was tested
 
-Linux (niri, `zenity` 4.2.2), with each agent's command line in non-interactive mode:
+By hand on Linux, with the real binary in the agents' interactive interfaces:
 
-| | MCP | Terminal | Terminal, sandboxed |
-| --- | --- | --- | --- |
-| Claude Code 2.1.355 | Window | Window | Not tested |
-| Codex 0.179.0 | Window, also with its sandbox on | Window | No window, no network |
-| Antigravity 1.6.2 | Window, also with its sandbox on | Window | No window, no network |
+- **Claude Code 2.1.355**, without permission checks: one question, accepted, covered two commands; a
+  refusal stopped it, and the agent did not retry.
+- **Antigravity 1.6.2**: the agent said why it needed the level and called `allow_production`; once
+  accepted in its card, the command ran.
 
-- Claude Code and Codex waited 75 seconds for an answer, and Antigravity 50.
-- Two sessions at once of each agent had separate server processes, which stayed the same between
-  calls and ended with the session.
-- Closing the window counted as a denial.
-- Claude Code's auto mode let MCP calls through without asking. Codex's auto-review is documented to
-  cover MCP tools that need approval, but was not tested.
-- In Antigravity, a rule for the server let its tools run without a prompt, and a rule for another
-  server did not.
+An earlier prototype showed that two sessions at once of each agent had separate server processes, which
+ended with the session.
 
-## Plan
+## Before release
 
-1. **Approvals:** `agent_approvals`, the window, the CLI path, errors, `doctor` and docs.
-2. **`keyko mcp`:** the tools, session grants, output redaction, setup docs and the skill.
-3. **Before release**, by hand:
-   - a person clicking each button (the prototype's windows all timed out or were closed);
-   - the full 60 seconds in Antigravity;
-   - the agents' interactive interfaces;
-   - whether T3 Code, the Antigravity app and its shared server mix conversations in one process;
-   - macOS.
-
-Automated tests replace the window with a fake one through a test-only hook that release builds do
-not contain.
+- Codex, which could not be tested: the account had no credits.
+- T3 Code, whose source shows these questions as an approval card, with Claude Code.
+- Whether T3 Code, the Antigravity app and its shared server mix conversations in one process.

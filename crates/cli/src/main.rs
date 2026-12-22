@@ -2,6 +2,7 @@
 //! with their own key or with level keys from a key server on the tailnet. No subcommand prints a
 //! secret value.
 
+mod approval;
 mod audit;
 mod commands;
 mod config;
@@ -288,6 +289,9 @@ enum Cmd {
     /// per level, agent mode, recovery and `check`. Read-only and offline: it never contacts the
     /// key server, unlocks a key file or runs key_cmd.
     Doctor,
+    /// Serve coding agents over MCP (stdio), so they can ask you, in their own interface, for what
+    /// `[agents]` does not allow. Your agent starts it: `claude mcp add keyko -- keyko mcp`.
+    Mcp,
     /// Install a git pre-commit hook that runs `keyko check` when `secrets/` changes.
     InstallHook {
         /// Replace an existing pre-commit hook that was not created by keyko.

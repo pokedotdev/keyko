@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use keyko_core::{
     AccessResponse, KeysResponse, decrypt_passphrase, is_encrypted_key_file, is_pq_public_key,
@@ -46,6 +47,8 @@ pub struct Keys<'a> {
     project: &'a Project,
     /// Coding agent detected via standard agent environment variables.
     pub agent: bool,
+    /// Levels the user allowed an agent to open.
+    approved: BTreeSet<String>,
     /// Level keys fetched so far: each invocation asks the server at most once per level.
     fetched: RefCell<BTreeMap<String, Zeroizing<String>>>,
     /// Passphrase-unlocked or command-fetched keys cached for this invocation so prompts happen at most once.
@@ -77,12 +80,28 @@ pub const AGENT_ENV_VARS: &[&str] = &[
     "ANTIGRAVITY_AGENT",
 ];
 
+/// Set by `keyko mcp`: whoever calls it is an agent, whatever the environment says.
+static SERVING_AGENT: AtomicBool = AtomicBool::new(false);
+
+pub fn serve_agent() {
+    SERVING_AGENT.store(true, Ordering::Relaxed);
+}
+
 pub fn is_agent() -> bool {
+    SERVING_AGENT.load(Ordering::Relaxed) || agent_variable_set()
+}
+
+fn agent_variable_set() -> bool {
     AGENT_ENV_VARS.iter().any(|name| {
         std::env::var_os(name).is_some_and(|v| {
             !v.is_empty() && v != "0" && v.to_str().is_none_or(|s| !s.eq_ignore_ascii_case("false"))
         })
     })
+}
+
+/// Whether the environment hands sops a key directly.
+pub fn key_in_environment() -> bool {
+    env_set("SOPS_AGE_KEY") || env_set("SOPS_AGE_KEY_FILE")
 }
 
 fn env_set(name: &str) -> bool {
@@ -766,9 +785,21 @@ impl Mine {
     }
 }
 
+thread_local! {
+    static COMMAND: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Makes `this_command` on this thread the command that does the same as an agent's request.
+pub fn set_this_command(command: String) {
+    COMMAND.set(Some(command));
+}
+
 /// A command line to repeat, for error messages: `keyko run production/api -- ./deploy.sh`.
 /// Leaves out keyko's own `--json`, which the person who runs it does not need.
 pub fn this_command() -> String {
+    if let Some(command) = COMMAND.with_borrow(Clone::clone) {
+        return command;
+    }
     let mut own = true;
     std::iter::once("keyko".to_string())
         .chain(std::env::args().skip(1).filter_map(|a| {
@@ -835,10 +866,54 @@ impl<'a> Keys<'a> {
         Keys {
             project,
             agent: is_agent(),
+            approved: BTreeSet::new(),
             fetched: RefCell::new(BTreeMap::new()),
             unlocked: RefCell::new(BTreeMap::new()),
             mine_cache: RefCell::new(None),
         }
+    }
+
+    /// Keys for what the user allows an agent to do, opened with the user's own key as if they ran
+    /// the command. The break-glass key stays under `[agents].allow_break_glass`.
+    pub fn approved(project: &'a Project, levels: BTreeSet<String>) -> Keys<'a> {
+        Keys {
+            approved: levels,
+            ..Keys::new(project)
+        }
+    }
+
+    /// Whether to look for the agent's key instead of the user's own.
+    fn agent_key(&self) -> bool {
+        self.agent && self.approved.is_empty()
+    }
+
+    /// Fails when these levels would not open even if the user allowed it, so keyko never
+    /// asks them in vain. Runs no `key_cmd` and does not contact the key server.
+    pub fn can_open(&self, levels: &BTreeSet<String>) -> Result<()> {
+        if let PersonalKeySource::Command { cmd, .. } =
+            resolve_personal_key_source(self.agent_key())?
+            && read_key_cmd_pub_cache(&cmd).is_none()
+        {
+            return Ok(());
+        }
+        let config = &self.project.config;
+        let mine = self.try_mine()?;
+        let person = mine.person.as_ref().and_then(|(n, _)| config.people.get(n));
+        for level in levels {
+            if person.is_some_and(|p| p.levels.contains(level)) {
+                for f in &mine.files {
+                    if f.private.is_none() && matches!(f.source, KeySource::File(_)) {
+                        // Locked: this says why, since an agent cannot unlock it.
+                        f.private_keys()?;
+                    }
+                }
+            } else if !(config.is_shared(level) && self.server().is_some())
+                && !(config.agents.allow_break_glass && self.break_glass_file().is_file())
+            {
+                return Err(self.no_access(&mine, level));
+            }
+        }
+        Ok(())
     }
 
     fn unlock_file(&self, file: &KeyFile) -> Result<Vec<Zeroizing<String>>> {
@@ -917,11 +992,12 @@ impl<'a> Keys<'a> {
             person: None,
             blocked_break_glass: false,
         };
-        let primary = match resolve_personal_key_source(self.agent)? {
+        let primary = match resolve_personal_key_source(self.agent_key())? {
             PersonalKeySource::AgentFile(path) | PersonalKeySource::File(path) => {
                 KeyFile::try_read(&path)?
             }
             PersonalKeySource::Command { cmd, allow_agent } => {
+                let allow_agent = allow_agent || !self.approved.is_empty();
                 Some(KeyFile::try_read_command(&cmd, allow_agent)?)
             }
         };
@@ -958,7 +1034,7 @@ impl<'a> Keys<'a> {
     }
 
     fn identity(&self, levels: &BTreeSet<String>, with_break_glass: bool) -> Result<KeyEnv> {
-        if env_set("SOPS_AGE_KEY") || env_set("SOPS_AGE_KEY_FILE") {
+        if key_in_environment() {
             return Ok(KeyEnv::Inherit);
         }
         if levels.is_empty() {
@@ -966,7 +1042,9 @@ impl<'a> Keys<'a> {
         }
         let config = &self.project.config;
         if self.agent
-            && let Some(level) = levels.iter().find(|l| !config.agents.allows_level(l))
+            && let Some(level) = levels
+                .iter()
+                .find(|l| !config.agents.allows_level(l) && !self.approved.contains(*l))
         {
             return Err(Error::new(
                 "AGENT_REFUSED",
@@ -1086,7 +1164,7 @@ impl<'a> Keys<'a> {
     /// Why you cannot open a level through `[people]`, and the command that fixes it.
     pub fn no_access(&self, mine: &Mine, level: &str) -> Error {
         let project = &self.project.config.project;
-        let key_desc = personal_key_label(self.agent);
+        let key_desc = personal_key_label(self.agent_key());
         if mine.blocked_break_glass {
             return Error::new(
                 "AGENT_REFUSED",

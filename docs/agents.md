@@ -41,6 +41,42 @@ allow_break_glass = false
 
 Personal key management (`keygen --upgrade`, `--lock`, `--unlock`, `--passphrase`) and unlocking passphrase-protected keys always remain blocked in agent mode.
 
+## Connecting your agent (`keyko mcp`)
+
+Instead of handing you a command to copy, keyko can ask you **inside your agent** when it needs something it may not open. Add it once, as an MCP server:
+
+```bash
+claude mcp add keyko -- keyko mcp
+codex mcp add keyko -- keyko mcp
+agy mcp add keyko keyko mcp
+```
+
+There is nothing to turn on in keyko. The first time the agent needs `production`, you see something like this in its interface:
+
+```text
+Let the agent use production secrets of storefront in any command until it closes?
+Runs: ./deploy.sh
+File: secrets/production/api.env
+```
+
+- **Accept** covers that level of that project for the session: until the agent closes, or an hour without using it. **Only this command** (where the agent shows it) allows just this one. **Decline** stops it.
+- `sync` asks apart, because it publishes.
+- Levels in `[agents].levels` never ask: your agent's own mode decides there. To be asked less, add `preview` to them.
+- An accepted request uses your own key, not `agent_key_file`. With `key_cmd`, your password manager may ask too.
+- Recovery codes, personal key management, `edit` and the break-glass key are never available, and a passphrase-protected key still has to be opened by you.
+- `run` hides the secret values (of 6 characters or more) in the output. That helps against accidents; a command can still encode them or send them elsewhere, so read what you accept.
+- Commands run on your machine, outside the agent's sandbox. That is why `run` is marked as destructive, so agents review it. Avoid allowing it permanently in an agent that has a reviewer, such as Claude Code's auto mode or Codex's auto-review.
+
+**Antigravity** asks before every MCP tool and does not show keyko's question, so there each closed level has a tool of its own, `allow_production`, whose permission card is the question. To be asked only that, allow the other tools in `~/.gemini/antigravity-cli/settings.json`. Do not allow `mcp(keyko/*)`: it includes `allow_production`.
+
+```json
+{ "permissions": { "allow": ["mcp(keyko/status)", "mcp(keyko/names)", "mcp(keyko/run)", "mcp(keyko/set_random)", "mcp(keyko/unset)", "mcp(keyko/sync)"] } }
+```
+
+**Agents without restrictions.** The question belongs to the agent, and keyko trusts its answer. An agent set to never ask may turn it down or accept it for you: Codex with full access is reported to turn it down, and then keyko gives you the command as usual.
+
+From the terminal nothing changes: `keyko run production/api` under an agent is refused, with the command for you.
+
 ## How an agent gets access
 
 - **On your machine** it uses what you use: your key, or your tailnet login. Nothing to set up. If you have neither, the agent can run `keyko join` and hand you the command it prints.

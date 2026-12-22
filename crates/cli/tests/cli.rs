@@ -2194,6 +2194,493 @@ fn doctor_explains_what_keyko_sees_without_touching_keys() {
     std::fs::rename(repo.path("config.bak"), repo.path("secrets/config.toml")).unwrap();
 }
 
+/// An agent connected to `keyko mcp`, that answers its questions.
+struct Agent {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    lines: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    next: u64,
+    /// The questions keyko asked since the last look.
+    questions: Vec<String>,
+}
+
+const QUESTIONS: &str = r#"{"elicitation":{"form":{},"url":{}}}"#;
+
+impl Agent {
+    fn connect(repo: &Repo, name: &str, capabilities: &str, env: &[(&str, &str)]) -> Agent {
+        use std::io::BufRead;
+        let mut child = repo
+            .command(&["mcp"], env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut agent = Agent {
+            stdin: child.stdin.take(),
+            lines: std::io::BufReader::new(child.stdout.take().unwrap()).lines(),
+            child,
+            next: 0,
+            questions: Vec::new(),
+        };
+        let capabilities: Value = serde_json::from_str(capabilities).unwrap();
+        let hello = agent.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": capabilities,
+                "clientInfo": { "name": name, "version": "1" },
+            }),
+            &Value::Null,
+        );
+        assert_eq!(hello["result"]["protocolVersion"], "2025-06-18");
+        agent.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        agent
+    }
+
+    fn send(&mut self, message: &Value) {
+        writeln!(self.stdin.as_mut().unwrap(), "{message}").unwrap();
+    }
+
+    fn receive(&mut self) -> Value {
+        serde_json::from_str(&self.lines.next().expect("keyko answers").unwrap()).unwrap()
+    }
+
+    /// Sends a request, and `answer` to each question until its response comes.
+    fn request(&mut self, method: &str, params: Value, answer: &Value) -> Value {
+        self.next += 1;
+        let id = self.next;
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        loop {
+            let message = self.receive();
+            if message["method"] == "elicitation/create" {
+                let question = message["params"]["message"].as_str().unwrap();
+                self.questions.push(question.to_string());
+                // Longer than an agent that answers without showing it.
+                if answer["unseen"] != true {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                self.send(&json!({
+                    "jsonrpc": "2.0", "id": message["id"], "result": answer["result"],
+                }));
+                continue;
+            }
+            assert_eq!(message["id"], id, "{message}");
+            return message;
+        }
+    }
+
+    /// Calls a tool: whether it worked, and what it returned.
+    fn call(&mut self, tool: &str, args: Value, answer: &Value) -> (bool, Value) {
+        let r = self.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": args }),
+            answer,
+        );
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        (
+            r["result"]["isError"] == false,
+            serde_json::from_str(text).unwrap(),
+        )
+    }
+
+    fn asked(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.questions)
+    }
+
+    fn tools(&mut self) -> Vec<String> {
+        self.request("tools/list", json!({}), &Value::Null)["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let _ = self.child.wait();
+    }
+}
+
+fn accept() -> Value {
+    json!({ "result": { "action": "accept", "content": {} } })
+}
+
+fn decline() -> Value {
+    json!({ "result": { "action": "decline" } })
+}
+
+fn show_a(target: &str) -> Value {
+    json!({ "target": target, "command": ["sh", "-c", "echo \"$A\"; test -n \"$A\""] })
+}
+
+#[test]
+fn agents_ask_the_user_through_mcp() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    let alice = key();
+    let config = people_config(&alice);
+    std::fs::write(repo.path("secrets/config.toml"), &config).unwrap();
+    let alice_file = key_file(&repo, "alice", &alice);
+    let me = [
+        ("KEYKO_KEY_FILE", alice_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    repo.set_as("dev", "A", "dev-value", &me);
+    repo.set_as("production/api", "A", "prod-value", &me);
+    repo.set_as("production/web", "A", "web-value", &me);
+    let mut agent = Agent::connect(&repo, "claude-code", QUESTIONS, &me);
+    assert_eq!(
+        agent.tools(),
+        ["status", "names", "run", "set_random", "unset", "sync"]
+    );
+
+    // Levels open to agents, and names, ask nothing. Values do not come back.
+    let (ok, v) = agent.call("run", show_a("dev"), &decline());
+    assert!(ok && v["exit_code"] == 0 && v["stdout"] == "[A]\n", "{v}");
+    let (ok, v) = agent.call("names", json!({ "target": "production/api" }), &decline());
+    assert!(ok && v["names"] == json!(["A"]), "{v}");
+    // The environment does not say it is an agent, but what it runs knows.
+    let nested = json!({ "target": "dev", "command": [
+        env!("CARGO_BIN_EXE_keyko"), "run", "production/api", "--", "true",
+    ]});
+    let (_, v) = agent.call("run", nested, &decline());
+    assert!(
+        v["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("agents can only open"),
+        "{v}"
+    );
+    assert!(agent.asked().is_empty());
+
+    // A no is a no, and the next request asks again.
+    let (ok, v) = agent.call("run", show_a("production/api"), &decline());
+    assert!(
+        !ok && v["code"] == "APPROVAL_DENIED" && v["action"].is_null(),
+        "{v}"
+    );
+    assert_eq!(
+        agent.asked(),
+        [
+            "Let the agent use production secrets of demo in any command until it closes?\n\
+          Runs: sh -c 'echo \"$A\"; test -n \"$A\"'\n\
+          File: secrets/production/api.env"
+        ]
+    );
+    // An agent that turns it down unseen gets the command for the user instead.
+    let unseen = json!({ "unseen": true, "result": { "action": "cancel" } });
+    let (_, v) = agent.call("run", show_a("production/api"), &unseen);
+    assert_eq!(v["code"], "AGENT_REFUSED", "{v}");
+    let action = v["action"].as_str().unwrap();
+    assert!(
+        action.starts_with("keyko run production/api -- sh -c"),
+        "{v}"
+    );
+    assert_eq!(agent.asked().len(), 1);
+
+    // Only this command, and then for the session: one yes covers the level.
+    let once = json!({ "result": { "action": "accept", "content": { "only_once": true } } });
+    let (ok, v) = agent.call("run", show_a("production/api"), &once);
+    assert!(ok && v["stdout"] == "[A]\n", "{v}");
+    let (ok, v) = agent.call("run", show_a("production/api"), &accept());
+    assert!(ok, "{v}");
+    assert_eq!(agent.asked().len(), 2);
+    let (ok, v) = agent.call("run", show_a("production/web"), &decline());
+    assert!(ok, "{v}");
+    let set = json!({ "target": "production/api", "name": "B" });
+    let (ok, v) = agent.call("set_random", set.clone(), &decline());
+    assert!(ok && v["set"] == "B", "{v}");
+    let b = repo.value("production/api", "B", &me).stdout;
+    assert_eq!(b.trim().len(), 64, "{b}");
+    assert!(agent.call("unset", set, &decline()).0);
+    let (_, v) = agent.call("status", json!({}), &decline());
+    assert_eq!(v["allowed_by_the_user"], json!(["production"]), "{v}");
+    assert!(agent.asked().is_empty());
+
+    // Another agent starts from nothing. Nothing is asked in vain.
+    let mut other = Agent::connect(&repo, "codex-mcp-client", QUESTIONS, &me);
+    let (_, v) = other.call("status", json!({}), &decline());
+    assert_eq!(v["allowed_by_the_user"], json!([]), "{v}");
+    let (_, v) = other.call("run", show_a("production/none"), &accept());
+    assert_eq!(v["code"], "TARGET_NOT_FOUND", "{v}");
+    let bad = json!({ "target": "production/api", "name": "not valid" });
+    let (ok, _) = other.call("set_random", bad, &accept());
+    assert!(!ok);
+    let bob = key();
+    let no_level = config.replace(r#", "production"] }"#, r#"] }"#).replacen(
+        "\n[[files]]",
+        &format!(
+            "bob = {{ key = \"{}\", levels = [\"production\"] }}\n\n[[files]]",
+            bob.public
+        ),
+        1,
+    );
+    std::fs::write(repo.path("secrets/config.toml"), no_level).unwrap();
+    let (_, v) = other.call("run", show_a("production/api"), &accept());
+    assert_eq!(v["code"], "LEVEL_DENIED", "{v}");
+    std::fs::write(repo.path("secrets/config.toml"), &config).unwrap();
+    assert!(other.asked().is_empty());
+
+    // An agent that cannot ask says what the user can run.
+    let mut plain = Agent::connect(&repo, "plain", "{}", &me);
+    let (_, v) = plain.call("run", show_a("production/api"), &accept());
+    assert_eq!(v["code"], "AGENT_REFUSED", "{v}");
+    assert!(plain.asked().is_empty());
+
+    // Without MCP nothing changes: agents are refused.
+    let mut env = me.to_vec();
+    env.push(("CLAUDECODE", "1"));
+    let r = repo.value("production/api", "A", &env);
+    assert!(
+        r.stderr.contains("agents can only open dev-level files"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[test]
+fn antigravity_asks_with_a_tool_per_level() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    let alice = key();
+    std::fs::write(repo.path("secrets/config.toml"), people_config(&alice)).unwrap();
+    let alice_file = key_file(&repo, "alice", &alice);
+    let me = [
+        ("KEYKO_KEY_FILE", alice_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    repo.set_as("production/api", "A", "prod-value", &me);
+    let mut agent = Agent::connect(&repo, "antigravity-client", QUESTIONS, &me);
+    let tools = agent.tools();
+    assert!(tools.contains(&"allow_production".into()), "{tools:?}");
+    assert!(
+        !tools
+            .iter()
+            .any(|t| t == "allow_dev" || t.ends_with("_sync")),
+        "{tools:?}"
+    );
+    let (_, v) = agent.call("run", show_a("production/api"), &accept());
+    assert_eq!(v["code"], "APPROVAL_REQUIRED", "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("call allow_production,"),
+        "{v}"
+    );
+    let (ok, v) = agent.call("allow_production", json!({}), &accept());
+    assert!(ok, "{v}");
+    let (ok, v) = agent.call("run", show_a("production/api"), &accept());
+    assert!(ok && v["exit_code"] == 0, "{v}");
+    assert!(agent.asked().is_empty());
+
+    // Other agents, which would not ask about it, do not have that tool.
+    let mut other = Agent::connect(&repo, "claude-code", QUESTIONS, &me);
+    let (ok, _) = other.call("allow_production", json!({}), &accept());
+    assert!(!ok);
+    let (_, v) = other.call("run", show_a("production/api"), &decline());
+    assert_eq!(v["code"], "APPROVAL_DENIED", "{v}");
+}
+
+#[test]
+fn allowed_files_open_with_the_users_own_key() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    let (alice, bot) = (key(), key());
+    let config = people_config(&alice).replacen(
+        "\n[[files]]",
+        &format!(
+            "bot = {{ key = \"{}\", levels = [\"dev\"] }}\n\n[[files]]",
+            bot.public
+        ),
+        1,
+    );
+    std::fs::write(repo.path("secrets/config.toml"), config).unwrap();
+    let alice_file = key_file(&repo, "alice", &alice);
+    let bot_file = key_file(&repo, "bot", &bot);
+    let me = [
+        ("KEYKO_KEY_FILE", alice_file.as_str()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    repo.set_as("production/api", "A", "prod-value", &me);
+
+    // The user's key comes from a command, and the agent has its own.
+    let marker = repo._tmp.path().join("key_cmd-ran");
+    let dir = repo.path(".xdg-config/keyko");
+    std::fs::create_dir_all(&dir).unwrap();
+    let user_config = dir.join("config.toml");
+    let text = format!(
+        "key_cmd = \"touch {} && cat {alice_file}\"\nagent_key_file = \"{bot_file}\"\n",
+        marker.display()
+    );
+    std::fs::write(&user_config, text).unwrap();
+    let env = [("KEYKO_KEY_FILE", ""), ("KEYKO_SERVER", "off")];
+    let mut agent = Agent::connect(&repo, "claude-code", QUESTIONS, &env);
+    // The command, which may show its own prompt, waits for the answer.
+    let (ok, v) = agent.call("run", show_a("production/api"), &decline());
+    assert!(!ok && !marker.exists(), "{v}");
+    let (ok, v) = agent.call("run", show_a("production/api"), &accept());
+    assert!(ok && marker.exists() && v["exit_code"] == 0, "{v}");
+
+    // A locked key would not open after a yes, so it does not ask.
+    let locked = repo._tmp.path().join("locked.txt");
+    let text = keyko_core::encrypt_passphrase(&format!("{}\n", alice.private), "pw").unwrap();
+    std::fs::write(&locked, text).unwrap();
+    std::fs::write(repo._tmp.path().join("locked.txt.pub"), &alice.public).unwrap();
+    let env = [
+        ("KEYKO_KEY_FILE", locked.to_str().unwrap()),
+        ("KEYKO_SERVER", "off"),
+    ];
+    let mut agent = Agent::connect(&repo, "claude-code", QUESTIONS, &env);
+    let (_, v) = agent.call("run", show_a("production/api"), &accept());
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("passphrase-protected"),
+        "{v}"
+    );
+    assert!(agent.asked().is_empty());
+}
+
+#[test]
+fn agents_ask_before_syncing_to_dokploy() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    repo.write_config(DOKPLOY);
+    repo.set("production/api", "TOKEN", "new-value");
+    let d = dokploy("TOKEN=stale", "");
+    let env = [
+        ("DOKPLOY_API_KEY", "dok"),
+        ("DOKPLOY_URL", d.fake.url.as_str()),
+    ];
+    let mut agent = Agent::connect(&repo, "claude-code", QUESTIONS, &env);
+    // Permission to use the secrets does not cover publishing them.
+    let run = json!({ "target": "production/api", "command": ["true"] });
+    let (ok, v) = agent.call("run", run, &accept());
+    assert!(ok, "{v}");
+    let sync = json!({ "target": "production/api", "deploy": true });
+    let (ok, v) = agent.call("sync", sync.clone(), &decline());
+    assert!(!ok && posts(&d).is_empty(), "{v}");
+    assert_eq!(v["code"], "APPROVAL_DENIED", "{v}");
+    let (ok, v) = agent.call("sync", sync.clone(), &accept());
+    assert!(ok && v["saved"] == true && v["deploying"] == true, "{v}");
+    assert!(!v.to_string().contains("new-value") && v.to_string().contains("TOKEN"));
+    assert_eq!(posts(&d).len(), 2);
+    assert!(agent.call("sync", sync, &decline()).0);
+    let asked = agent.asked();
+    assert_eq!(asked.len(), 3);
+    assert!(
+        asked[1].starts_with("Let the agent sync production secrets of demo to Dokploy until")
+            && asked[1].contains("Saves to Dokploy: and redeploys the application"),
+        "{asked:?}"
+    );
+
+    // Without MCP: refused before anything else, as always.
+    let mut env = env.to_vec();
+    env.push(("CLAUDECODE", "1"));
+    let r = repo.run_env(&["sync", "production/api", "--yes"], "", &env);
+    assert!(
+        r.stderr.contains("agents cannot sync secrets to Dokploy"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[test]
+fn mcp_stops_commands_that_are_cancelled_or_left_behind() {
+    if !has_sops() {
+        return;
+    }
+    let repo = Repo::new();
+    repo.set("dev", "A", "dev-value");
+    let mut agent = Agent::connect(&repo, "claude-code", QUESTIONS, &[]);
+    let started = |file: &Path| {
+        let pid = |f: &Path| {
+            std::fs::read_to_string(f)
+                .ok()
+                .filter(|t| t.ends_with('\n'))
+        };
+        let start = std::time::Instant::now();
+        while pid(file).is_none() {
+            assert!(start.elapsed().as_secs() < 20, "the command starts");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        pid(file).unwrap().trim().to_string()
+    };
+    let alive = |pid: &str| {
+        Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    let ends = |pid: &str| {
+        let start = std::time::Instant::now();
+        while alive(pid) {
+            assert!(start.elapsed().as_secs() < 20, "the command ends");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let slow = |file: &Path| {
+        let script = format!("sleep 60 & echo $! > {}; wait", file.display());
+        json!({ "name": "run", "arguments": { "target": "dev", "command": ["sh", "-c", script] } })
+    };
+
+    let first = repo._tmp.path().join("first");
+    agent.send(
+        &json!({ "jsonrpc": "2.0", "id": "slow", "method": "tools/call", "params": slow(&first) }),
+    );
+    let pid = started(&first);
+    // Meanwhile it still answers.
+    let (ok, _) = agent.call("names", json!({ "target": "dev" }), &Value::Null);
+    assert!(ok && alive(&pid));
+    agent.send(&json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": "slow" },
+    }));
+    ends(&pid);
+
+    // A cancelled question frees the next request, and gets no answer of its own.
+    let ask =
+        json!({ "name": "run", "arguments": { "target": "production/api", "command": ["true"] } });
+    repo.set("production/api", "A", "prod-value");
+    agent.send(&json!({ "jsonrpc": "2.0", "id": "ask", "method": "tools/call", "params": ask }));
+    let question = agent.receive();
+    assert_eq!(question["method"], "elicitation/create", "{question}");
+    agent.send(&json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": "ask" },
+    }));
+    let withdrawn = agent.receive();
+    assert_eq!(
+        withdrawn["method"], "notifications/cancelled",
+        "{withdrawn}"
+    );
+    assert_eq!(withdrawn["params"]["requestId"], question["id"]);
+    let (ok, _) = agent.call("names", json!({ "target": "dev" }), &Value::Null);
+    assert!(ok);
+
+    let second = repo._tmp.path().join("second");
+    agent.send(
+        &json!({ "jsonrpc": "2.0", "id": "left", "method": "tools/call", "params": slow(&second) }),
+    );
+    let pid = started(&second);
+    drop(agent);
+    ends(&pid);
+}
+
 fn recovery_code(stdout: &str) -> String {
     stdout
         .split_whitespace()

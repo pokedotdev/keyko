@@ -128,6 +128,15 @@ fn loose_mode(path: &Path) -> Option<u32> {
 }
 
 pub(super) fn doctor(cwd: &Path) -> Result<()> {
+    report(inspect(cwd, false))
+}
+
+/// What `doctor --json` gives, for an agent on MCP; `asks` when keyko can ask the user through it.
+pub(super) fn data(cwd: &Path, asks: bool) -> Value {
+    to_json(&inspect(cwd, asks))
+}
+
+fn inspect(cwd: &Path, asks: bool) -> Vec<Section> {
     let agent = is_agent();
     let mut sections = Vec::new();
     let found = Project::try_find(cwd);
@@ -311,7 +320,7 @@ pub(super) fn doctor(cwd: &Path) -> Result<()> {
     sections.push(key);
 
     let Some(p) = project else {
-        return report(sections);
+        return sections;
     };
     let config = &p.config;
     let keys = Keys::new(p);
@@ -340,6 +349,9 @@ pub(super) fn doctor(cwd: &Path) -> Result<()> {
             None
         };
         match how {
+            Some(_) if asks && !config.agents.allows_level(&level) => {
+                access.add(Status::Info, format!("{level}: keyko asks the user first"));
+            }
             Some(_) if agent && !config.agents.allows_level(&level) => {
                 access.add(
                     Status::Info,
@@ -372,7 +384,12 @@ pub(super) fn doctor(cwd: &Path) -> Result<()> {
             .copied()
             .filter(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()))
             .collect();
-        agents.add(Status::Info, format!("detected ({})", vars.join(", ")));
+        let how = if vars.is_empty() {
+            "keyko mcp".to_string()
+        } else {
+            vars.join(", ")
+        };
+        agents.add(Status::Info, format!("detected ({how})"));
         agents.add(
             Status::Info,
             format!("agents open {}", config.agents.levels_summary()),
@@ -396,6 +413,12 @@ pub(super) fn doctor(cwd: &Path) -> Result<()> {
                 "not detected; under a coding agent keyko opens {}",
                 config.agents.levels_summary()
             ),
+        );
+    }
+    if !asks {
+        agents.add(
+            Status::Info,
+            "agents connected to `keyko mcp` can ask you for the rest (docs/agents.md)",
         );
     }
     sections.push(agents);
@@ -459,36 +482,47 @@ pub(super) fn doctor(cwd: &Path) -> Result<()> {
         }
     }
     sections.push(check);
-    report(sections)
+    sections
+}
+
+fn count(sections: &[Section], status: Status) -> usize {
+    sections
+        .iter()
+        .flat_map(|s| &s.items)
+        .filter(|i| i.status == status)
+        .count()
+}
+
+fn to_json(sections: &[Section]) -> Value {
+    let data: Vec<Value> = sections
+        .iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "items": s.items.iter().map(|i| json!({
+                    "status": i.status.token(),
+                    "message": i.message,
+                    "action": i.action,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({
+        "sections": data,
+        "summary": {
+            "errors": count(sections, Status::Error),
+            "warnings": count(sections, Status::Warning),
+        },
+    })
 }
 
 fn report(sections: Vec<Section>) -> Result<()> {
-    let count = |s: Status| {
-        sections
-            .iter()
-            .flat_map(|x| &x.items)
-            .filter(|i| i.status == s)
-            .count()
-    };
-    let (errors, warnings) = (count(Status::Error), count(Status::Warning));
+    let (errors, warnings) = (
+        count(&sections, Status::Error),
+        count(&sections, Status::Warning),
+    );
     if crate::output::json() {
-        let data: Vec<Value> = sections
-            .iter()
-            .map(|s| {
-                json!({
-                    "name": s.name,
-                    "items": s.items.iter().map(|i| json!({
-                        "status": i.status.token(),
-                        "message": i.message,
-                        "action": i.action,
-                    })).collect::<Vec<_>>(),
-                })
-            })
-            .collect();
-        crate::output::print_data(json!({
-            "sections": data,
-            "summary": { "errors": errors, "warnings": warnings },
-        }));
+        crate::output::print_data(to_json(&sections));
         return Ok(());
     }
     for (i, section) in sections.iter().enumerate() {
