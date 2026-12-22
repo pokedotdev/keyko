@@ -36,7 +36,7 @@ keyko check                      # makes sure everything is encrypted
 git add secrets && git commit -m "Add DATABASE_URL"
 ```
 
-Do you already have `.env` files? [Import them](docs/migrating.md#from-env-files) with `keyko import .env --to dev`.
+Do you already have `.env` files? [Import them](docs/migrating.md#from-env-files) with `keyko import .env --to dev`, or [ask your coding agent](docs/agents.md#import-env-files) to move them all.
 
 Run `keyko install-hook` to check automatically before each commit that changes `secrets/`.
 

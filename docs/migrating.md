@@ -22,7 +22,7 @@ Do you use a coding agent? [It can plan the migration for you](agents.md#import-
    keyko import apps/api/.env.production --to production/api
    ```
 4. Run your project with keyko, for example `keyko run dev -- pnpm dev`.
-5. When everything works, delete the `.env` files. Run `keyko check`, and commit `secrets/`.
+5. When everything works, delete the `.env` files. keyko lists the values that it did not import, so save the ones you still need first. Run `keyko check`, and commit `secrets/`.
 
 **If a `.env` file was ever committed to git, rotate its values.** They stay in the history.
 
@@ -68,12 +68,12 @@ You can use the same file more than once, for example to split it into several t
 
 ### Values that are not clear
 
-Programs do not all read `.env` files in the same way. For example, `PASS=a$b` can be a password with a `$`, or a reference to the variable `b`. When a value is not clear, keyko stops and asks you to choose:
+Programs do not all read `.env` files in the same way. For example, `PASS=a$b` can be a password with a `$`, or a reference to the variable `b`. The same can happen with backslashes, a `#`, backticks, quotes inside a value, and values with several lines. When a value is not clear, keyko stops and asks you to choose:
 
 | Choice | What it does |
 | --- | --- |
-| `literal` | Keeps the value as it is written. |
-| `expand` | Reads it as a shell does: replaces `$NAME`, `${NAME}` and `${NAME:-default}` with values from the same file, and resolves backslashes. |
+| `literal` | Keeps the value as it is written, without the quotes around it. |
+| `expand` | Reads it as a shell does: replaces `$NAME`, `${NAME}` and `${NAME:-default}` with values from the same file, and resolves backslashes. It never runs commands. |
 | `skip` | Leaves it out. |
 
 In the command, use `--literal PASS` or `--expand PASS`.

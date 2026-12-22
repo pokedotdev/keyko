@@ -139,6 +139,7 @@ keyko remembers the public key that `key_cmd` gives, in `~/.config/keyko/key_cmd
 | `KEYKO_PASSPHRASE` | The passphrase of a locked key file. |
 | `KEYKO_AGENT` | Set it to `1` to turn on [agent mode](agents.md). |
 | `KEYKO_SOPS` | The `sops` program to use. |
+| `DOKPLOY_API_KEY`, `DOKPLOY_URL` | Used instead of the ones in your [Dokploy settings](#dokploy). |
 | `XDG_CONFIG_HOME` | Where your settings are, if not in `~/.config`. |
 
 ### Which key is used

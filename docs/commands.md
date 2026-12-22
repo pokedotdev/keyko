@@ -25,7 +25,9 @@ Copies values from `.env` files into `secrets/`, encrypted. It shows names, neve
 - `import --plan` reads a [plan](migrating.md#many-files-at-once) from stdin, to import several files at once.
 - `--dry-run` shows what would change. `--yes` does not ask before importing.
 
-It imports everything or nothing, checks that the values open again, and never changes or deletes your `.env` files. If `secrets/` already has another value for a name, it keeps that one, unless you list the name in `--overwrite`.
+- `--skip` leaves names out. `--literal` and `--expand` say how to read [values that are not clear](migrating.md#values-that-are-not-clear).
+
+It imports everything or nothing, checks that the values open again, and never changes or deletes your `.env` files. If `secrets/` already has another value for a name, it keeps that one, unless you list the name in `--overwrite`. If a file in `secrets/` changes while you decide, it imports nothing.
 
 Coding agents can scan and do dry runs. To import, [they ask you](agents.md#import-env-files) first.
 
@@ -89,7 +91,7 @@ It fails when keyko has a known vulnerability, when your project or settings hav
 
 ## JSON output
 
-Add `--json` to get one JSON object on stdout, for scripts and agents. It works with `check`, `doctor`, `whoami`, `people`, `recovery`, `import` and `audit`, and with the errors of `run`.
+Add `--json` to get one JSON object on stdout, for scripts and agents. It works with `check` (without `--remote`), `doctor`, `whoami`, `people`, `recovery`, `import` and `audit`, and with the errors of `run`.
 
 ```json
 { "version": 1, "ok": true, "data": { "person": "alice", "levels": ["dev"] } }

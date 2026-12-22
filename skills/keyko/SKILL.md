@@ -158,6 +158,7 @@ Do not add people to `config.toml` by hand: `people add` also re-encrypts the fi
 | --- | --- |
 | `agents can only open ...` or `agents cannot ...` | Give the user the command in the message. |
 | `the user did not allow ...` | Do not retry. Ask how to continue. |
+| `... changed in the meantime, so nothing was imported` | Check the plan again, tell the user what is different, and import again. |
 | `your key file ... is passphrase-protected` | Give the user the command to run. |
 | `your key is provided by key_cmd; agents cannot invoke it ...` | Give the user the command, or suggest `agent_key_file` in `~/.config/keyko/config.toml`. |
 | `... you have none at ...; run: keyko join` | See [When the user has no access](#when-the-user-has-no-access). |
