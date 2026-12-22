@@ -341,7 +341,7 @@ impl Server {
             ),
             tool(
                 "import",
-                "Moves values from `.env` files into secrets/, all or nothing, without showing them. It always asks the user, so try the plan with check_import first. The `.env` files stay as they are.",
+                "Moves values from `.env` files into secrets/, all or nothing, without showing them. It always asks the user: first try the plan with check_import, and tell them in chat what goes where. The `.env` files stay as they are.",
                 changes.clone(),
                 json!({ "plan": plan }),
                 &["plan"],
