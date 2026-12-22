@@ -43,28 +43,37 @@ jobs:
       matrix:
         include:
           # A fixed image: ubuntu-latest moves to new releases whose package mirrors can lag.
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04, name: linux-amd64 }
-          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, name: linux-arm64 }
-          - { target: x86_64-apple-darwin, os: macos-latest, name: darwin-amd64 }
-          - { target: aarch64-apple-darwin, os: macos-latest, name: darwin-arm64 }
+          - { name: linux-amd64, os: ubuntu-24.04, targets: x86_64-unknown-linux-musl }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-musl }
+          # One job for both: macOS runners can take so long to get that GitHub cancels the job.
+          - { name: darwin, os: macos-latest, targets: x86_64-apple-darwin aarch64-apple-darwin }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      TARGETS: ${{ matrix.targets }}
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add $TARGETS
       - name: Build
         run: |
-          bins="--bin keyko"
-          # The runner's gcc compiles ring's C for musl too, so no musl-tools (and no apt) needed.
-          case "${{ matrix.target }}" in
-            *linux*) bins="$bins --bin keyko-server"; export "CC_$(echo '${{ matrix.target }}' | tr - _)=gcc" ;;
-          esac
-          cargo build --release --locked --target ${{ matrix.target }} $bins
           mkdir dist
-          cp target/${{ matrix.target }}/release/keyko dist/keyko-${{ matrix.name }}
-          if [ -f target/${{ matrix.target }}/release/keyko-server ]; then
-            cp target/${{ matrix.target }}/release/keyko-server dist/keyko-server-${{ matrix.name }}
-          fi
+          for target in $TARGETS; do
+            bins="keyko"
+            case "$target" in
+              x86_64-*) arch=amd64 ;;
+              aarch64-*) arch=arm64 ;;
+              *) echo "::error::no asset name for $target"; exit 1 ;;
+            esac
+            case "$target" in
+              # The runner's gcc compiles ring's C for musl too, so no musl-tools (and no apt) needed.
+              *linux*) os=linux; bins="$bins keyko-server"; export "CC_$(echo "$target" | tr - _)=gcc" ;;
+              *darwin*) os=darwin ;;
+            esac
+            cargo build --release --locked --target "$target" $(printf -- '--bin %s ' $bins)
+            for bin in $bins; do
+              cp "target/$target/release/$bin" "dist/$bin-$os-$arch"
+            done
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
