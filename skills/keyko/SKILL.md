@@ -17,6 +17,12 @@ A project with `secrets/config.toml` keeps its secrets in git, encrypted. `keyko
 - **Do not edit `secrets/*.env` or `secrets/.sops.yaml` by hand.** The only exception is a git conflict (see below).
 - **When keyko refuses, do not look for a way around it.** Its error ends with the command to run. If that command is for the user, give it to them exactly as it is.
 
+## Use the MCP tools when you have them
+
+Prefer the tools of the MCP server `keyko` to the commands below: they work outside your sandbox, and can ask the user for permission. They are `status`, `names`, `run`, `set_random`, `unset`, `sync`, `scan_env_files`, `check_import` and `import`.
+
+If you have a general tool such as `call_mcp_tool`, you will not see them in your list of tools. Call `call_mcp_tool` with the server `keyko` and the tool `status` first. Use the commands only if that fails.
+
 ## Look around
 
 ```bash
@@ -67,7 +73,12 @@ keyko run production/api -- ./deploy.sh
 
 ## Move `.env` files to keyko
 
-You plan it with names, and keyko moves the values. If your agent has keyko's MCP tools, use them for every step: `scan_env_files`, `check_import` and `import`. They work outside your sandbox, and `import` asks the user for you. Only without them, use `keyko import --scan --json`, and `keyko import --plan --dry-run --json` with the plan on stdin. Never write the plan to a file.
+You plan it with names, and keyko moves the values.
+
+- **With MCP** ([look for it first](#use-the-mcp-tools-when-you-have-them)): `scan_env_files`, `check_import` and `import`, which asks the user for you.
+- **Without it:** `keyko import --scan --json`, and `keyko import --plan --dry-run --json` with the plan on stdin.
+
+Never write the plan to a file.
 
 1. **Scan.** You get the files, their names, and what stands out: empty, repeated, unclear or production-looking values, and files in git.
 2. **Learn how the project uses them.** Read the code, `package.json` scripts, Docker files, CI and the framework's rules for `.env` files. `.env.example` is safe to open.

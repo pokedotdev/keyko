@@ -16,3 +16,6 @@ computer.
 How to apply: leave allowed levels to the agent's own mode, and ask only for the others, through
 `keyko mcp`, with as few steps as possible. Prefer the agent's standard permission rules over
 keyko options: the user chose them over a keyko bypass flag, which is deferred, not rejected.
+
+Seen with real agents (2026-12): Antigravity 1.6.2 loads MCP tools lazily, and often uses the terminal
+unless the user says "use keyko's MCP tools". Its card shows the plan only with Ctrl+O.

@@ -204,7 +204,7 @@ pub(super) fn import(cwd: &Path, options: Options) -> Result<()> {
         return Err(Error::new(
             "AGENT_REFUSED",
             format!(
-                "agents cannot import secrets on their own; ask the user to run it:\n{command}"
+                "agents cannot import secrets on their own; call the tool import of the MCP server keyko, which asks the user, or without it ask them to run:\n{command}"
             ),
         )
         .with_action(command));

@@ -53,7 +53,9 @@ To be asked only about those, allow the others in `~/.gemini/antigravity-cli/set
 { "permissions": { "allow": ["mcp(keyko/status)", "mcp(keyko/names)", "mcp(keyko/scan_env_files)", "mcp(keyko/check_import)", "mcp(keyko/run)", "mcp(keyko/set_random)", "mcp(keyko/unset)", "mcp(keyko/sync)"] } }
 ```
 
-Do not allow `mcp(keyko/*)` or `mcp(keyko/import)`. For `allow_production` and `import`, that card is the only question you get.
+Antigravity may use commands in the terminal instead of these tools. If you prefer the tools, tell it: "use keyko's MCP tools".
+
+Do not allow `mcp(keyko/*)` or `mcp(keyko/import)`. For `allow_production` and `import`, that card is the only question you get. It does not show the plan of an import, so read what the agent says first, or press Ctrl+O to see it.
 
 ## Import `.env` files
 
