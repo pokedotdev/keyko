@@ -54,7 +54,7 @@ for (const p of PLATFORMS) {
   const pkg = {
     name: `@pokedotdev/keyko-${p.name}`,
     version,
-    description: `The keyko binary for ${p.os} ${p.cpu}; install @pokedotdev/keyko instead`,
+    description: `The keyko program for ${p.os} ${p.cpu}. Install @pokedotdev/keyko instead`,
     homepage: template.homepage,
     license: template.license,
     repository: repository("npm"),

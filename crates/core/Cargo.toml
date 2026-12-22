@@ -1,13 +1,13 @@
 [package]
 name = "keyko-core"
-description = "Shared types for the keyko CLI and key server"
+description = "Internal types and age key helpers for the keyko CLI"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
 homepage.workspace = true
 readme = "README.md"
-keywords = ["secrets", "sops", "age", "tailscale"]
+keywords = ["secrets", "sops", "age"]
 categories = ["cryptography"]
 rust-version.workspace = true
 

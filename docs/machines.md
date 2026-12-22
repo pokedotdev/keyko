@@ -1,11 +1,29 @@
-# Machines: CI and build platforms
+# CI and builds
 
-Machines cannot log in to the tailnet or keep a person's key, so each keeps its own age key:
+A machine that needs secrets, such as a CI runner, gets its own key.
 
-1. Create it: `keyko keygen --out <file>`.
-2. Add its public key under `[machines]`, and its name to the `machines = [...]` of the `[[files]]` rules it may open.
-3. Run `keyko rekey`.
-4. Set the file's last line as the machine's `SOPS_AGE_KEY` secret, then delete the file.
+## Create a key for a machine
+
+1. Create the key:
+
+   ```bash
+   keyko keygen --out ci-key.txt
+   ```
+
+2. In `secrets/config.toml`, add the public key it prints under `[machines]`, and name the machine in the rules it needs:
+
+   ```toml
+   [machines]
+   ci = "age1pq1..."
+
+   [[files]]
+   path = "production/*"
+   level = "production"
+   machines = ["ci"]
+   ```
+
+3. Run `keyko rekey`, then commit `secrets/`.
+4. Save the last line of `ci-key.txt` as the secret `SOPS_AGE_KEY` in your CI or build platform. Then delete the file.
 
 ## GitHub Actions
 
@@ -15,29 +33,38 @@ Machines cannot log in to the tailnet or keep a person's key, so each keeps its 
     SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
 ```
 
-## Build platforms
+## Cloudflare Pages, Netlify, Vercel
 
-A build platform that installs JavaScript dependencies first (Cloudflare Pages, Netlify, Vercel, ...), with `keyko` in `devDependencies`:
+With `@pokedotdev/keyko` in your `devDependencies`, use this build command:
 
 ```bash
 pnpm exec keyko run auto --optional -- npm run build
 ```
 
-Without npm, use the pinned release:
+- `auto` picks the file for the branch being built. It knows Cloudflare Pages and GitHub Actions; elsewhere, name the file, for example `preview/web`.
+- `--optional` builds without keyko's values when that file does not exist.
+
+### Without npm
+
+Copy [`scripts/install.sh`](../scripts/install.sh) into your project. It downloads one version and checks it against the checksum you give it, which you can find in the release's `SHA256SUMS`:
 
 ```bash
-scripts/install-keyko.sh 0.6.1 <sha256> .cache/keyko && .cache/keyko run auto --optional -- npm run build
+scripts/install.sh 0.6.1 <sha256> .cache/keyko && .cache/keyko run auto --optional -- npm run build
 ```
 
-`auto` reads the branch from `CF_PAGES_BRANCH` or GitHub Actions; elsewhere, name the file (`run preview/web`). With `--optional`, an environment that has no file yet builds with the platform's own variables.
+## Check every change
 
-## Checking in CI
+`keyko check` makes sure that every file is encrypted for the right people. It needs no key and no network:
 
-`check` needs no key, so CI can run `keyko check` (or `keyko check --strict` to fail if any legacy X25519 key remains) on every change to `secrets/`.
+```yaml
+- run: pnpm exec keyko check
+```
 
-## Scheduled security audits
+Add `--strict` to also fail on old keys that are not post-quantum.
 
-Keep push/PR checks fast and offline with `keyko check`, and run `keyko audit` on a weekly schedule to catch new OSV.dev advisories, outdated `keyko`/`sops` releases, and aged keys without blocking daily deploys:
+## Audit every week
+
+`keyko audit` looks for known vulnerabilities, new versions and weak settings. It uses the network, so run it on a schedule:
 
 ```yaml
 on:
@@ -57,8 +84,6 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec keyko audit
-      # Without npm, install a pinned release instead:
-      # - run: scripts/install-keyko.sh <version> <sha256> .cache/keyko && .cache/keyko audit
 ```
 
-Add `--strict` if you want upstream `sops`/`age` advisories, available updates, or `max_age_days` warnings to fail the workflow; silence inapplicable upstream IDs with `ignore_advisories` in `secrets/config.toml`.
+Add `--strict` to fail on warnings too. To silence an advisory that does not affect you, add it to [`ignore_advisories`](configuration.md#project-settings).

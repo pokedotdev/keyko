@@ -1,5 +1,5 @@
 {
-  description = "keyko: encrypted secrets in git with SOPS + age, shared with your team";
+  description = "Encrypted secrets in git, shared with your team. Built on SOPS and age";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

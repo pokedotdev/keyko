@@ -1,6 +1,6 @@
 [package]
 name = "keyko-server"
-description = "Hands out keyko level keys to callers that Tailscale grants them to"
+description = "Experimental key server for keyko, for teams on Tailscale"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true

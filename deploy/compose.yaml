@@ -1,5 +1,5 @@
 # The key server, reachable only on the tailnet. Runs with `docker compose up -d` on any Docker
-# host, or as a Dokploy Compose service (README.md, Key server setup).
+# host, or as a Dokploy Compose service (docs/key-server.md).
 #
 # The tailscale container joins the tailnet as its own node (tag:keyko) and runs
 # `tailscale serve` from serve.json: HTTPS on 443, the caller's identity and app capabilities
