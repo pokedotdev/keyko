@@ -1,6 +1,6 @@
-//! keyko: encrypted secrets in git with SOPS + age, shared with your team. Each person opens them
-//! with their own key or with level keys from a key server on the tailnet. No subcommand prints a
-//! secret value.
+//! keyko: encrypted secrets in git, shared with your team. Built on SOPS and age. Each person opens
+//! them with their own key, or with level keys from the experimental key server. No subcommand
+//! prints a secret value.
 
 mod approval;
 mod audit;
@@ -109,21 +109,20 @@ pub fn info(message: &str) {
     eprintln!("keyko: {message}");
 }
 
-/// Secrets in git with SOPS + age. A target is `dev`, `<env>/<file>` (`production/api`), `auto`
-/// (the `auto` file of the current branch's environment) or a path to a .env file under secrets/.
+/// Encrypted secrets in git, shared with your team.
 ///
-/// Keys: SOPS_AGE_KEY or SOPS_AGE_KEY_FILE when set (CI, Cloudflare Pages); else your own key
-/// (`key_cmd` or `agent_key_file` in ~/.config/keyko/config.toml, KEYKO_KEY_FILE, or
-/// ~/.config/keyko/key.txt) for the levels [people] gives you, and the level keys the key
-/// server gives you for the rest, kept in memory; else the break-glass key file. Under coding
-/// agents (KEYKO_AGENT, AI_AGENT, CLAUDECODE, CODEX_CI, etc.) only dev is opened by default,
-/// configurable via [agents] in secrets/config.toml.
+/// A <TARGET> names a file in secrets/: `dev` is secrets/dev.env, `production/api` is
+/// secrets/production/api.env, and `auto` is the file for the current branch.
+///
+/// Start with `keyko init` in a new project, or `keyko join` in an existing one. If something does
+/// not work, run `keyko doctor`.
+///
+/// Documentation: https://github.com/pokedotdev/keyko
 #[derive(Parser)]
 #[command(version, about, long_about)]
 struct Cli {
-    /// Machine-readable output on stdout: `{"version":1,"ok":...,"data":...}` or, on failure,
-    /// `"error":{"code","message","action"}`. For check, doctor, whoami, people, recovery, audit,
-    /// and the errors of run.
+    /// Print JSON, for scripts and agents. For check, doctor, whoami, people, recovery, audit and
+    /// the errors of run.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -132,50 +131,51 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Start a project: secrets/config.toml, with you as its first person.
+    /// Start a project, with you in it.
     Init {
-        /// Your name in [people] (default: from git's user.name).
+        /// Your name in the project (default: from git's user.name).
         #[arg(long)]
         name: Option<String>,
         /// The project's name (default: the directory's).
         #[arg(long)]
         project: Option<String>,
     },
-    /// Join a project: with an invite code from `people invite`, take the place it holds for
-    /// you and push it; with a recovery code from `recovery setup`, get your key back on a new
-    /// machine (nothing is committed); without either, create your key and print the command
-    /// that adds you.
+    /// Join a project, or get your key on a new machine.
+    ///
+    /// With an invite code, it adds your key to the project, then commits and pushes secrets/. With
+    /// a recovery code or a password manager, it gets the key you already have. With neither, it
+    /// creates your key and prints the command that a teammate runs to add you.
     Join {
-        /// Your name in [people] (default: from git's user.name). An invite already names you,
-        /// and a recovery code finds you.
+        /// Your name in the project (default: from git's user.name). Codes already know it.
         name: Option<String>,
-        /// With an invite code: commit the change to secrets/ but do not push it.
+        /// With an invite code: commit secrets/ but do not push.
         #[arg(long)]
         no_push: bool,
-        /// Get your key from this shell command (a password manager, a keychain, anything that
-        /// prints it) instead of asking: checks the key is in [people], then saves it as key_cmd
-        /// in ~/.config/keyko/config.toml.
+        /// Get your key from a command that prints it, such as a password manager, and remember
+        /// the command in ~/.config/keyko/config.toml.
         #[arg(long, value_name = "CMD", conflicts_with = "no_push")]
         key_cmd: Option<String>,
     },
-    /// The people who open files with their own key: list, add, remove.
+    /// List, invite, add or remove people.
     People {
-        /// Print full public keys instead of shortening post-quantum keys.
+        /// Print whole public keys.
         #[arg(long)]
         full: bool,
         #[command(subcommand)]
         cmd: Option<PeopleCmd>,
     },
-    /// Your personal key, encrypted with a recovery code in secrets/recovery/, so a new machine
-    /// gets it back without another machine or a teammate. Without a subcommand: who has one.
+    /// Manage your recovery code, which gets your key onto a new machine.
+    ///
+    /// Your key is stored in secrets/recovery/, encrypted with the code. Without a subcommand, it
+    /// shows who has a recovery file.
     Recovery {
         #[command(subcommand)]
         cmd: Option<RecoveryCmd>,
     },
-    /// Run a command with a file's secrets in its environment, and nowhere else.
+    /// Run a command with a file's values in its environment.
     Run {
         target: String,
-        /// When the file does not exist, run the command without it.
+        /// Run the command even if the file does not exist.
         #[arg(long)]
         optional: bool,
         #[arg(
@@ -186,52 +186,52 @@ enum Cmd {
         )]
         cmd: Vec<String>,
     },
-    /// The environment a branch deploys to (the current branch by default).
+    /// Show the environment of a branch (default: the current one).
     Env { branch: Option<String> },
-    /// Key names of a file, without decrypting.
+    /// List the names in a file. Needs no key.
     Names { target: String },
-    /// Set a value: prompted (hidden), read from stdin, or random.
+    /// Set a value: asks for it, hidden, or reads it from stdin.
     Set {
         target: String,
         name: String,
-        /// A random hex value of this many bytes (at least 16).
+        /// Set this many random bytes, in hexadecimal (at least 16).
         #[arg(long, value_name = "BYTES")]
         random: Option<usize>,
     },
-    /// Remove a key.
+    /// Remove a value.
     Unset { target: String, name: String },
-    /// Open the decrypted file in $EDITOR (people only by default).
+    /// Open the decrypted file in $EDITOR.
     Edit { target: String },
-    /// Every file encrypted for its recipients, every environment mapped. Needs no key.
+    /// Check that every file is encrypted for the right people. Needs no key.
     Check {
-        /// Also compare key names with Dokploy.
+        /// Also compare names with Dokploy.
         #[arg(long)]
         remote: bool,
-        /// Fail when any legacy X25519 key is configured or present in a file.
+        /// Also fail on old keys that are not post-quantum.
         #[arg(long)]
         strict: bool,
     },
-    /// The age public keys that can open each file.
+    /// Show who can open each file.
     Recipients {
         target: Option<String>,
-        /// Print full public keys instead of shortening post-quantum keys.
+        /// Print whole public keys.
         #[arg(long)]
         full: bool,
     },
-    /// Regenerate secrets/.sops.yaml and re-encrypt every file for its recipients.
+    /// Re-encrypt every file after you edit secrets/config.toml.
     Rekey {
-        /// Also rotate each file's AES-256-GCM data key.
+        /// Also give every file a new encryption key.
         #[arg(long)]
         rotate: bool,
     },
-    /// Rekey without a removed key, with new data keys, and list what it could read.
+    /// Finish removing a key you took out of secrets/config.toml, and list the values to rotate.
     Revoke { public_key: String },
-    /// Re-sign a file after resolving a git conflict by hand.
+    /// Repair a file after you resolve a git conflict in it.
     MergeFix { target: String },
-    /// Save a file as its Dokploy application's environment.
+    /// Save a file as the environment of its Dokploy application.
     Sync {
         target: String,
-        /// Show which names would change; save nothing.
+        /// Only show which names would change.
         #[arg(long)]
         dry_run: bool,
         /// Do not ask before saving.
@@ -241,37 +241,37 @@ enum Cmd {
         #[arg(long)]
         deploy: bool,
     },
-    /// Rotate one key at a time in a `name=key,...` list.
+    /// Manage a value that holds several `name=key` pairs.
     #[command(subcommand)]
     Pair(PairCmd),
-    /// Create a break-glass key file, or with --level a new level key.
+    /// Create a key for a machine or for emergencies, or protect or upgrade yours.
     Keygen {
-        /// Create this level: its public key goes into secrets/config.toml, its private key to
-        /// the key server's Dokploy service or --out.
-        #[arg(long)]
+        /// Experimental key server: create this level's key (docs/key-server.md).
+        #[arg(long, hide = true)]
         level: Option<String>,
-        /// Write the private key to this new file (mode 0600) instead.
+        /// The key file (default: .age/key.txt for a new key, or yours with --lock and --unlock).
         #[arg(long)]
         out: Option<std::path::PathBuf>,
         /// Redeploy the key server after saving a level key to it.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         deploy: bool,
-        #[arg(long)]
+        #[arg(long, hide = true)]
         yes: bool,
-        /// Upgrade your personal key to post-quantum hybrid (keeping any legacy key below it).
+        /// Upgrade your key to a post-quantum one. Keeps the old one for other projects.
         #[arg(long, conflicts_with_all = ["level", "out", "deploy", "yes", "lock", "unlock", "passphrase"])]
         upgrade: bool,
-        /// Encrypt a key file with a passphrase (`--out`, or your personal key file).
+        /// Protect your key file with a passphrase.
         #[arg(long, conflicts_with_all = ["level", "deploy", "yes", "upgrade", "unlock", "passphrase"])]
         lock: bool,
-        /// Decrypt a passphrase-protected key file back to plaintext (`--out`, or your personal key file).
+        /// Remove the passphrase from your key file.
         #[arg(long, conflicts_with_all = ["level", "deploy", "yes", "upgrade", "lock", "passphrase"])]
         unlock: bool,
-        /// Protect a newly created break-glass key file with a passphrase.
+        /// Protect the new key with a passphrase.
         #[arg(long, conflicts_with_all = ["level", "deploy", "yes", "upgrade", "lock", "unlock"])]
         passphrase: bool,
     },
-    /// Replace a level's key: new key pair, files re-encrypted with new data keys.
+    /// Experimental key server: replace a level's key (docs/key-server.md).
+    #[command(hide = true)]
     RotateLevel {
         level: String,
         /// Write the new private key to this new file (mode 0600) instead of Dokploy.
@@ -283,30 +283,31 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
-    /// Who you are in [people], and who the key server sees you as and which levels it gives you.
+    /// Show who you are and your levels.
     Whoami,
-    /// What keyko sees here and what to do about each problem: tools, project, your key, access
-    /// per level, agent mode, recovery and `check`. Read-only and offline: it never contacts the
-    /// key server, unlocks a key file or runs key_cmd.
+    /// Show what keyko sees on this machine and how to fix each problem.
+    ///
+    /// It changes nothing, works offline, and never unlocks or decrypts anything.
     Doctor,
-    /// Serve coding agents over MCP (stdio), so they can ask you, in their own interface, for what
-    /// `[agents]` does not allow. Your agent starts it: `claude mcp add keyko -- keyko mcp`.
+    /// Let coding agents use keyko and ask you for permission (MCP server).
+    ///
+    /// Your agent starts it. Add it once, for example: claude mcp add keyko -- keyko mcp
     Mcp,
-    /// Install a git pre-commit hook that runs `keyko check` when `secrets/` changes.
+    /// Run `keyko check` before each commit that changes secrets/.
     InstallHook {
-        /// Replace an existing pre-commit hook that was not created by keyko.
+        /// Replace a pre-commit hook that keyko did not create.
         #[arg(long)]
         force: bool,
     },
-    /// Check known vulnerabilities (OSV.dev), available updates, and local cryptographic hygiene.
+    /// Look for known vulnerabilities, new versions and weak settings.
     Audit {
-        /// Skip network checks (OSV.dev and GitHub Releases) and run local hygiene checks only.
+        /// Check only this machine and project, without the network.
         #[arg(long)]
         offline: bool,
-        /// Treat warnings (upstream advisories, legacy keys, outdated versions, aged secrets) as failures.
+        /// Fail on warnings too.
         #[arg(long)]
         strict: bool,
-        /// Bypass the 1-hour local advisory and release cache.
+        /// Ask again instead of using answers from the last hour.
         #[arg(long)]
         no_cache: bool,
     },
@@ -314,39 +315,39 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum PeopleCmd {
-    /// Each person, their levels and key (the default).
+    /// List people, their levels and keys (the default).
     List {
-        /// Print full public keys instead of shortening post-quantum keys.
+        /// Print whole public keys.
         #[arg(long)]
         full: bool,
     },
-    /// Add someone, give them more levels, or replace their key; re-encrypts their files.
+    /// Add someone by public key, give them more levels, or replace their key.
     Add {
         name: String,
-        /// Their age public key (from `keyko join`). Optional when they are already listed.
+        /// Their public key, from `keyko join`. Not needed to give more levels.
         key: Option<String>,
-        /// Levels to give them, comma-separated (default: dev, for someone new).
+        /// Levels to give, separated by commas (default for someone new: dev).
         #[arg(long, alias = "level", value_delimiter = ',')]
         levels: Vec<String>,
     },
-    /// Add someone before they have a key: commits and pushes secrets/, and prints a one-time
-    /// code they give to `keyko join`.
+    /// Add someone with a one-time code, which they give to `keyko join`. Commits and pushes
+    /// secrets/.
     Invite {
         name: String,
-        /// Levels to give them, comma-separated (default: dev).
+        /// Levels to give, separated by commas (default: dev).
         #[arg(long, alias = "level", value_delimiter = ',')]
         levels: Vec<String>,
-        /// Allow levels other than dev: until it is used, the code opens them.
+        /// Allow levels other than dev. Until it is used, the code opens them.
         #[arg(long)]
         any_level: bool,
-        /// Commit the change to secrets/ but do not push it.
+        /// Commit secrets/ but do not push.
         #[arg(long)]
         no_push: bool,
     },
-    /// Remove someone, or only some of their levels; gives their files new data keys.
+    /// Remove someone, or only some of their levels, and list the values to rotate.
     Remove {
         name: String,
-        /// Only take these levels, comma-separated.
+        /// Remove only these levels, separated by commas.
         #[arg(long, alias = "level", value_delimiter = ',')]
         levels: Vec<String>,
     },
@@ -354,28 +355,27 @@ enum PeopleCmd {
 
 #[derive(Subcommand)]
 enum RecoveryCmd {
-    /// Encrypt your key with a new recovery code (or one from another project) into
-    /// secrets/recovery/<you>.age; commits and pushes secrets/.
+    /// Create a recovery code, or reuse one from another project. Commits and pushes secrets/.
     Setup {
-        /// Commit the change to secrets/ but do not push it.
+        /// Commit secrets/ but do not push.
         #[arg(long)]
         no_push: bool,
     },
-    /// Check a recovery code against a recovery file and its person's key; changes nothing.
+    /// Check that a recovery code works. Changes nothing.
     Verify {
         /// Whose recovery file (default: yours).
         name: Option<String>,
     },
-    /// Replace your recovery file with one for a new code; commits and pushes secrets/.
+    /// Replace your recovery code. Commits and pushes secrets/.
     Rotate {
-        /// Commit the change to secrets/ but do not push it.
+        /// Commit secrets/ but do not push.
         #[arg(long)]
         no_push: bool,
     },
-    /// Delete a recovery file (default: yours); commits and pushes secrets/.
+    /// Delete a recovery file (default: yours). Commits and pushes secrets/.
     Remove {
         name: Option<String>,
-        /// Commit the change to secrets/ but do not push it.
+        /// Commit secrets/ but do not push.
         #[arg(long)]
         no_push: bool,
     },
@@ -383,9 +383,9 @@ enum RecoveryCmd {
 
 #[derive(Subcommand)]
 enum PairCmd {
-    /// The names in the list.
+    /// Show the names in the list.
     List { target: String, list: String },
-    /// Add a new random key, and set it in each `<target>:VAR` too.
+    /// Add a pair with a random key, and save that key in each TARGET:VAR too.
     Add {
         target: String,
         list: String,
@@ -393,7 +393,7 @@ enum PairCmd {
         #[arg(value_name = "TARGET:VAR")]
         also: Vec<String>,
     },
-    /// Remove a key; the last one cannot be removed.
+    /// Remove a pair. The last one cannot be removed.
     Remove {
         target: String,
         list: String,
