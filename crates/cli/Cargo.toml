@@ -1,13 +1,13 @@
 [package]
 name = "keyko"
-description = "Encrypted secrets in git with SOPS + age, shared with your team"
+description = "Encrypted secrets in git, shared with your team. Built on SOPS and age"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
 homepage.workspace = true
 readme = "../../README.md"
-keywords = ["secrets", "sops", "age", "tailscale", "dotenv"]
+keywords = ["secrets", "dotenv", "encryption", "sops", "age"]
 categories = ["command-line-utilities", "cryptography", "development-tools"]
 rust-version.workspace = true
 

@@ -1,8 +1,8 @@
 {
   "name": "@pokedotdev/keyko",
   "version": "0.0.0",
-  "description": "Encrypted secrets in git with SOPS + age, shared with your team",
-  "keywords": ["secrets", "sops", "age", "git", "tailscale", "dotenv"],
+  "description": "Encrypted secrets in git, shared with your team. Built on SOPS and age",
+  "keywords": ["secrets", "env", "dotenv", "encryption", "git", "sops", "age", "cli"],
   "homepage": "https://github.com/pokedotdev/keyko",
   "bugs": "https://github.com/pokedotdev/keyko/issues",
   "license": "MIT",

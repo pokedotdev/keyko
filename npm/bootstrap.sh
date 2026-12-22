@@ -32,7 +32,7 @@ for name in "${names[@]}"; do
 {
   "name": "$name",
   "version": "0.0.0",
-  "description": "Placeholder that reserves the name for keyko; install the latest @pokedotdev/keyko release",
+  "description": "Reserved for keyko. Install @pokedotdev/keyko",
   "homepage": "https://github.com/pokedotdev/keyko",
   "license": "MIT",
   "repository": {
@@ -42,7 +42,7 @@ for name in "${names[@]}"; do
   }
 }
 EOF
-  printf '# %s\n\nPlaceholder; see https://github.com/pokedotdev/keyko\n' "$name" > "$dir/README.md"
+  printf '# %s\n\nReserved for keyko: https://github.com/pokedotdev/keyko\n' "$name" > "$dir/README.md"
   (cd "$dir" && npm publish --access public)
 done
 

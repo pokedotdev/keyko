@@ -1,6 +1,6 @@
 # Proposal: agent approvals
 
-Status: implemented in #12, for 0.6.1. The first design used a window of the desktop; it changed before
+Status: shipped in 0.6.1 (#12). The first design used a window of the desktop; it changed before
 release (see [Alternatives considered](#alternatives-considered)).
 
 ## Goal
@@ -173,7 +173,7 @@ By hand on Linux, with the real binary in the agents' interactive interfaces:
 An earlier prototype showed that two sessions at once of each agent had separate server processes, which
 ended with the session.
 
-## Before release
+## Still to test
 
 - Codex, which could not be tested: the account had no credits.
 - macOS.

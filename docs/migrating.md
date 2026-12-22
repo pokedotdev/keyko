@@ -1,74 +1,55 @@
-# Migrating an existing project
+# Migrating
 
-This covers a project that uses SOPS with one age key per person (for example a script with `.age/key.txt` files and a hand-written `secrets/.sops.yaml`), and a tierkey 0.1 project that listed people under `[machines]`. Either can use personal keys, a key server, or both. It also covers a project from before keyko was renamed from tierkey.
+- [From plain SOPS and age](#from-plain-sops-and-age)
+- [From tierkey](#from-tierkey)
+- [To post-quantum keys](#to-post-quantum-keys)
+
+## From plain SOPS and age
+
+For a project with its own script and a hand-written `secrets/.sops.yaml`:
+
+1. Write `secrets/config.toml`, using the [example](configuration.md#project-settings):
+   - people and their levels in `[people]`
+   - CI and other machines in `[machines]`
+   - the path rules of `.sops.yaml` in `[[files]]`, in the same order
+   - your branches in `[[branches]]`
+2. Run `keyko rekey`. It re-encrypts every file and replaces `.sops.yaml`.
+3. For each key that you left out, run `keyko revoke <public-key>`. It lists the values to rotate.
+4. Replace the old script in your build commands and CI with `keyko`.
+5. Run `keyko check`, then commit `secrets/`.
+
+If someone's key is in `.age/key.txt`, it keeps working once its public key is in `[people]`.
 
 ## From tierkey
 
-keyko was called tierkey up to 0.3. The files under `secrets/` are unchanged, and the old names keep working for now:
+keyko was called tierkey until version 0.3. Your files in `secrets/` don't change, and the old names still work:
 
-- **Your key.** `~/.config/tierkey/key.txt` is used while there is no `~/.config/keyko/key.txt`. Move it when you like: `mv ~/.config/tierkey ~/.config/keyko`.
-- **Environment variables.** Each `TIERKEY_*` variable stands in for its `KEYKO_*` name, with a warning, unless that one is set. Rename them in CI, `.envrc` files and the key server's environment.
-- **The key server.** On the default capability it reads grants of both `github.com/pokedotdev/keyko/cap/keyko` and `github.com/pokedotdev/tierkey/cap/tierkey`, so the tailnet policy and `serve.json` keep working. To move, add the new capability next to the old one in the policy grants and in `AcceptAppCaps`, deploy the new server, then remove the old one. `keyko keygen --level` and `keyko rotate` with `[dokploy.key_server]` save keys under `KEYKO_KEY__...`, keeping the older keys from `TIERKEY_KEY__...`; delete the old variable afterwards.
-- **Invite codes** that start with `TIERKEY-INVITE-` still work with `keyko join`.
+1. Install keyko, and replace `tierkey` with `keyko` in your scripts and CI.
+2. Rename the variables that start with `TIERKEY_` to `KEYKO_`. keyko warns about the ones it finds.
+3. Move your key: `mv ~/.config/tierkey ~/.config/keyko`.
+4. Run `keyko check`.
 
-Then:
+Old invite codes, which start with `TIERKEY-INVITE-`, still work.
 
-1. Install keyko (`cargo binstall keyko`, `npm i -D @pokedotdev/keyko`, or the release binaries) and replace `tierkey` with `keyko` in scripts, CI and docs.
-2. Run `keyko check`. The header of `secrets/.sops.yaml` still names tierkey until the next command that writes it (`set`, `rekey`, ...); commit it then.
-
-## To personal keys
-
-1. List each person under `[people]` with their levels (see [People](people.md)), and remove them from `[machines]` and from the `machines = [...]` of `[[files]]` rules. Levels that only people open need no `[levels]` entry.
-2. Run `keyko rekey`, then `keyko check`, and commit.
-
-People's existing `.age/key.txt` keeps working, for agents too (`dev` only), since its public key is now under `[people]`. `KEYKO_KEY_FILE` is no longer needed.
-
-## To a key server
-
-1. **Write `secrets/config.toml`.** Copy the path rules from `.sops.yaml` into `[[files]]` (in the same order) and the branch map into `[[branches]]`. Put the maintainer's existing public key in `break_glass`: their `.age/key.txt` becomes the break-glass key and keeps working (it is the default break-glass path). Move machine keys to `[machines]`. List each level with an empty key, `dev = ""`, until it is created; `check` reports them.
-2. **Deploy the key server** with no level keys yet, and the policy grants (see [Key server setup](key-server.md#setup)).
-3. **Create the levels**, with the maintainer's key. `keyko keygen --level dev --out dev-key.txt` writes the level's public key into the config and its private key to a file. Put the file's last line in the server's `KEYKO_KEY__<PROJECT>__DEV`, restart the server, and delete the file. With `[dokploy.key_server]`, `--yes --deploy` saves it there instead. Then `keyko whoami` shows the levels you get.
-4. **Re-encrypt.** `keyko rekey` replaces `.sops.yaml` with the generated one and re-encrypts every file for its level, machines and break-glass key. Personal keys are no longer recipients.
-5. **New data keys.** `rekey` only rewraps each file's data key, so a personal key that opened an old version in git history can still open the data key and, with it, values set later. For every personal key other than the break-glass one, run `keyko revoke <age-pubkey>`: it gives the files it could open new data keys, and lists the values to rotate at their source if that person should lose access.
-6. **Switch the tooling.** Replace the old script with a shim (`exec keyko "$@"`), update the CI check to `keyko check`, the build commands, and the docs. Delete personal `.age/` keys other than the maintainer's break-glass key.
-7. Run `keyko check`, and commit.
+If your project is from tierkey 0.1, people may be listed in `[machines]`. Move them to `[people]` with their levels, remove their names from `machines = [...]` in `[[files]]`, and run `keyko rekey`.
 
 ## To post-quantum keys
 
-New keys generated by keyko (`init`, `join`, `keygen`, `rotate-level`, `people invite`) use hybrid post-quantum `age` (`mlkem768x25519`: `age1pq1...` public keys and `AGE-SECRET-KEY-PQ-1...` private keys), combined with SOPS's `AES-256-GCM` value encryption. Projects still using legacy X25519 keys (`age1...`) continue to work, with a warning from `keyko check`.
+New keys are post-quantum and start with `age1pq1`. Old ones start with `age1` and still work, with a warning. A file is only protected when **all** its keys are post-quantum, so replace every one.
 
-Remember that in SOPS, if a file still lists even a single legacy X25519 recipient, that copy of the file's data key remains exposed to future quantum attacks — and reusing an old data key leaves future writes exposed.
-
-0. **Upgrade all clients, CI pins, and `keyko-server` to 0.5.0+ first.** `keyko 0.4.x` rejects `age1pq1...` keys and new `secrets/config.toml` fields (`require_pq`, `max_age_days`, `ignore_advisories`), and `keyko-server 0.4.x` fails to start on `AGE-SECRET-KEY-PQ-1...` variables. Because `init`, `join`, `people invite`, `keygen --upgrade`, and `rotate-level` on 0.5.0 immediately write post-quantum keys (and `rotate-level --deploy` writes them to the server), upgrade every teammate, CI pin (`scripts/install.sh`, npm lockfiles, Nix flake inputs), and `keyko-server` deployment to 0.5.0 before anyone creates or migrates keys. Note also that 0.5.0 requires `https://` for remote `server` and `[dokploy].url` endpoints (loopback HTTP is allowed, or set `KEYKO_ALLOW_INSECURE_HTTP=1`) and `sops >= 3.12`.
-
-1. **Upgrade personal keys.** Each person in `[people]` runs:
+1. **Update keyko to 0.5 or later everywhere**: teammates, CI and builds. Older versions cannot read the new keys.
+2. **People.** Each person runs this in every project, then commits and pushes `secrets/`:
 
    ```bash
    keyko keygen --upgrade
    ```
 
-   This prepends a new `AGE-SECRET-KEY-PQ-1...` key to `~/.config/keyko/key.txt` while keeping any legacy key below it, so other unmigrated projects keep opening. When run inside a project, it also replaces your `[people]` entry with your post-quantum public key, rotates the affected files' data keys, and re-encrypts them. Run `keyko keygen --upgrade` once inside each project you belong to, then commit and push `secrets/`.
-2. **Rotate shared level keys** (if using a key server):
-
-   ```bash
-   keyko rotate-level dev --deploy
-   keyko rotate-level preview --deploy
-   keyko rotate-level production --deploy
-   ```
-
-   (Or `--out <file>` without Dokploy, placing the new key in front of the old one in `KEYKO_KEY__<PROJECT>__<LEVEL>` until no branch still needs the old key.)
-3. **Replace machine and break-glass keys.** Generate new keys with `keyko keygen --out <file>`, update `[machines]` and `break_glass` in `secrets/config.toml` (and update `SOPS_AGE_KEY` in CI / build platforms), then run:
+   It keeps the old key in the same file, so other projects still open.
+3. **Machines and break-glass keys.** Create new ones with `keyko keygen --out FILE`, replace them in `secrets/config.toml`, and update `SOPS_AGE_KEY` in your CI. Then run:
 
    ```bash
    keyko rekey --rotate
    ```
+4. **Require them.** Add `require_pq = true` to `secrets/config.toml`, and run `keyko check`.
 
-   `rekey` automatically rotates data keys when removing a legacy X25519 recipient; `--rotate` ensures every file gets a fresh AES-256-GCM data key and fresh nonces even if recipients already changed.
-4. **Enforce post-quantum keys in CI.** Add `require_pq = true` to `secrets/config.toml` and verify:
-
-   ```bash
-   keyko check --strict
-   ```
-
-   With `require_pq = true`, `keyko check`, `keyko set`, `keyko edit`, `keyko unset`, and adding legacy keys fail if any legacy X25519 key remains, while migration commands (`keygen --upgrade`, `rotate-level`, `rekey`) keep working so you can finish migrating safely.
-5. **Old git history and long-lived secrets.** Migrating and rotating data keys protects future versions of your files, not snapshots already committed under legacy X25519 keys. In a private repository, rewriting git history (e.g., with `git filter-repo` followed by a force-push) shrinks future exposure, but it cannot erase existing clones, forks, or caches. For any secret that must remain confidential long-term and was ever committed to a public or widely cloned repository under a legacy X25519 key, rotate the secret value itself at its source.
+Git history still holds files encrypted with the old keys. If a value must stay secret for many years, rotate it at its source.
