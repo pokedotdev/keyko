@@ -50,7 +50,7 @@ pnpm exec keyko run auto --optional -- npm run build
 Copy [`scripts/install.sh`](../scripts/install.sh) into your project. It downloads one version and checks it against the checksum you give it, which you can find in the release's `SHA256SUMS`:
 
 ```bash
-scripts/install.sh 0.6.2 <sha256> .cache/keyko && .cache/keyko run auto --optional -- npm run build
+scripts/install.sh 0.6.3 <sha256> .cache/keyko && .cache/keyko run auto --optional -- npm run build
 ```
 
 ## Check every change
