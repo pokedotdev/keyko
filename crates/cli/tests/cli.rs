@@ -5011,3 +5011,274 @@ fn key_cmd_auto_caches_public_key_and_agent_key_file_avoids_prompts() {
         missing_who.stderr
     );
 }
+
+/// A project of alice's with `.env` files of its own, and the environment that makes her the user.
+fn import_repo() -> (Repo, String) {
+    let repo = Repo::new();
+    let alice = key();
+    std::fs::write(repo.path("secrets/config.toml"), people_config(&alice)).unwrap();
+    let file = key_file(&repo, "alice", &alice);
+    std::fs::create_dir_all(repo.path("apps/api")).unwrap();
+    std::fs::create_dir_all(repo.path("node_modules/x")).unwrap();
+    std::fs::write(repo.path(".gitignore"), ".env\n").unwrap();
+    std::fs::write(
+        repo.path(".env"),
+        "# local\nDATABASE_URL=postgres://v-local\nexport STRIPE_KEY='sk_live_v-shared'\nOLD_TOKEN=v-old\nBLANK=\nURL=http://v-host:$PORT/x\nPORT=3000\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.path("apps/api/.env.production"),
+        "DB=postgres://v-prod\nSTRIPE_KEY=sk_live_v-shared\nPEM=\"-----v-begin\nv-body=\n-----end\"\n",
+    )
+    .unwrap();
+    std::fs::write(repo.path(".env.example"), "DATABASE_URL=\n").unwrap();
+    std::fs::write(repo.path("node_modules/x/.env"), "NOT=mine\n").unwrap();
+    git(&repo.root, &["add", "apps", ".gitignore", ".env.example"]);
+    let mut commit = Command::new("git");
+    commit
+        .arg("-C")
+        .arg(&repo.root)
+        .args(["commit", "-qm", "x"])
+        .envs(GIT_ENV);
+    assert!(commit.status().unwrap().success());
+    (repo, file)
+}
+
+const PLAN: &str = r#"
+[[import]]
+from = ".env"
+to = "dev"
+skip = ["OLD_TOKEN"]
+expand = ["URL"]
+
+[[import]]
+from = "apps/api/.env.production"
+to = "production/api"
+rename = { DB = "DATABASE_URL" }
+literal = ["PEM"]
+"#;
+
+#[test]
+fn imports_env_files_with_a_plan_and_never_shows_values() {
+    if !has_sops() {
+        return;
+    }
+    let (repo, file) = import_repo();
+    let alice = [("KEYKO_KEY_FILE", file.as_str()), ("KEYKO_SERVER", "off")];
+    let agent = [alice[0], alice[1], ("KEYKO_AGENT", "1")];
+    let quiet = |r: &Run| {
+        for secret in ["v-", "sk_live", "postgres:"] {
+            assert!(!r.all().contains(secret), "shows a value: {}", r.all());
+        }
+    };
+
+    // An agent sees what there is, by name.
+    let r = repo.run_env(&["import", "--scan", "--json"], "", &agent);
+    assert!(r.ok(), "{}", r.all());
+    quiet(&r);
+    let data = json_of(&r)["data"].clone();
+    let files = data["files"].as_array().unwrap();
+    let paths: Vec<&str> = files.iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, [".env", ".env.example", "apps/api/.env.production"]);
+    assert_eq!(files[0]["git"], "ignored");
+    assert_eq!(files[2]["git"], "committed");
+    assert_eq!(files[1]["example"], true);
+    let var = |file: usize, name: &str| {
+        let vars = files[file]["variables"].as_array().unwrap();
+        vars.iter().find(|v| v["name"] == name).unwrap().clone()
+    };
+    assert_eq!(var(0, "STRIPE_KEY")["looks_live"], true);
+    assert_eq!(var(0, "BLANK")["empty"], true);
+    assert!(var(0, "URL")["unclear"].as_str().unwrap().contains('$'));
+    assert_eq!(var(0, "PORT")["unclear"], Value::Null);
+    assert_eq!(data["same_value"].as_array().unwrap().len(), 1);
+    let r = repo.run_env(&["import", "--scan"], "", &alice);
+    quiet(&r);
+    assert!(
+        r.stdout.contains("same value: STRIPE_KEY in .env"),
+        "{}",
+        r.stdout
+    );
+
+    // A dry run writes nothing. Applying is up to the user, with a command that works as given.
+    let r = repo.run_env(&["import", "--plan", "--dry-run"], PLAN, &agent);
+    assert!(r.ok(), "{}", r.all());
+    quiet(&r);
+    assert!(!repo.path("secrets/dev.env").exists());
+    let r = repo.run_env(&["import", "--plan", "--yes", "--json"], PLAN, &agent);
+    assert!(!r.ok() && !repo.path("secrets/dev.env").exists());
+    quiet(&r);
+    let error = json_of(&r)["error"].clone();
+    assert_eq!(error["code"], "AGENT_REFUSED");
+    let action = error["action"].as_str().unwrap();
+    assert!(
+        action.starts_with("keyko import --plan <<'PLAN'\n"),
+        "{action}"
+    );
+    let bin = env!("CARGO_BIN_EXE_keyko");
+    let script = action.replacen(
+        "keyko import --plan",
+        &format!("{bin} import --plan --yes"),
+        1,
+    );
+    let mut sh = repo.command(&[], &alice);
+    let env: Vec<_> = sh
+        .get_envs()
+        .map(|(k, v)| (k.to_owned(), v.map(ToOwned::to_owned)))
+        .collect();
+    sh = Command::new("sh");
+    sh.arg("-c").arg(&script).current_dir(&repo.root);
+    for (k, v) in env {
+        match v {
+            Some(v) => sh.env(k, v),
+            None => sh.env_remove(k),
+        };
+    }
+    let r = Run::from(sh.output().unwrap());
+    assert!(r.ok(), "{}", r.all());
+    quiet(&r);
+    for text in [
+        "DATABASE_URL (from DB)",
+        "skipped   OLD_TOKEN",
+        "empty     BLANK",
+        "line breaks become \\n in PEM",
+        "apps/api/.env.production was committed to git",
+        "imported 7 values, and checked that they open",
+        "rm .env apps/api/.env.production",
+    ] {
+        assert!(r.stderr.contains(text), "{text}: {}", r.stderr);
+    }
+
+    for (target, name, value) in [
+        ("dev", "DATABASE_URL", "postgres://v-local"),
+        ("dev", "STRIPE_KEY", "sk_live_v-shared"),
+        ("dev", "URL", "http://v-host:3000/x"),
+        ("production/api", "DATABASE_URL", "postgres://v-prod"),
+        ("production/api", "PEM", "-----v-begin\\nv-body=\\n-----end"),
+    ] {
+        let r = repo.run_env(&["run", target, "--", "printenv", name], "", &alice);
+        assert_eq!(
+            r.stdout,
+            format!("{value}\n"),
+            "{target} {name}: {}",
+            r.stderr
+        );
+    }
+    assert!(repo.path(".env").exists(), "the .env files stay");
+    let r = repo.run_env(&["check"], "", &alice);
+    assert!(r.ok(), "{}", r.all());
+
+    // Again: nothing to do, and an agent cannot compare a level it may not open.
+    let r = repo.run_env(&["import", "--plan"], PLAN, &alice);
+    assert!(
+        r.ok() && r.stderr.contains("nothing to import"),
+        "{}",
+        r.all()
+    );
+    let r = repo.run_env(&["import", "--plan", "--dry-run", "--json"], PLAN, &agent);
+    let changes: BTreeSet<String> = json_of(&r)["data"]["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|t| t["variables"].as_array().unwrap().clone())
+        .map(|v| v["change"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(changes, BTreeSet::from(["present".into(), "same".into()]));
+}
+
+#[test]
+fn import_stops_instead_of_guessing_losing_or_replacing() {
+    if !has_sops() {
+        return;
+    }
+    let (repo, file) = import_repo();
+    let alice = [("KEYKO_KEY_FILE", file.as_str()), ("KEYKO_SERVER", "off")];
+    let refused = |args: &[&str], input: &str, code: &str, texts: &[&str]| {
+        let mut args = args.to_vec();
+        args.extend(["--yes", "--json"]);
+        let r = repo.run_env(&args, input, &alice);
+        let v = json_of(&r);
+        assert_eq!(v["error"]["code"], code, "{}", r.all());
+        let message = v["error"]["message"].as_str().unwrap();
+        for text in texts {
+            assert!(message.contains(text), "{text}: {message}");
+        }
+        assert!(!r.all().contains("v-"), "shows a value: {}", r.all());
+        assert!(!repo.path("secrets/dev.env").exists());
+    };
+
+    refused(
+        &["import", ".env", "--to", "dev"],
+        "",
+        "VALUE_UNCLEAR",
+        &["URL (.env:6)"],
+    );
+    // Every problem at once.
+    refused(
+        &["import", "--plan"],
+        "[[import]]\nfrom = \".env\"\nto = \"dev\"\nonly = [\"PORT\", \"NOPE\"]\nskip = [\"URL\"]\n",
+        "PLAN_INVALID",
+        &[
+            "only names NOPE",
+            "DATABASE_URL in .env is not imported anywhere",
+            "OLD_TOKEN",
+        ],
+    );
+    refused(
+        &["import", "--plan"],
+        &format!(
+            "{PLAN}\n[[import]]\nfrom = \"apps/api/.env.production\"\nto = \"dev\"\nonly = [\"DB\"]\nrename = {{ DB = \"DATABASE_URL\" }}\n"
+        ),
+        "PLAN_INVALID",
+        &["DATABASE_URL has different values in .env and apps/api/.env.production"],
+    );
+    // A .env file piped as a plan by mistake.
+    refused(
+        &["import", "--plan"],
+        &repo.read(".env"),
+        "PLAN_INVALID",
+        &["at line"],
+    );
+    refused(
+        &["import", "/etc/hostname", "--to", "dev"],
+        "",
+        "SOURCE_INVALID",
+        &["pipe it"],
+    );
+    std::fs::write(repo.path("bad.env"), "A=1\nv-loose-line\n").unwrap();
+    refused(
+        &["import", "bad.env", "--to", "dev"],
+        "",
+        "SOURCE_INVALID",
+        &["bad.env:2"],
+    );
+
+    // From stdin, and existing values stay unless they are named.
+    repo.set_as("dev", "PORT", "4000", &alice);
+    repo.set_as("dev", "ONLY_HERE", "v-here", &alice);
+    let from_stdin = ["import", "-", "--to", "dev", "--yes"];
+    let r = repo.run_env(&from_stdin, "PORT=3000\nNEW=v-new\n", &alice);
+    assert!(r.ok() && r.stderr.contains("kept      PORT"), "{}", r.all());
+    assert!(!r.stderr.contains("rm "), "{}", r.stderr);
+    assert_eq!(repo.value("dev", "PORT", &alice).stdout, "4000");
+    assert_eq!(repo.value("dev", "NEW", &alice).stdout, "v-new");
+    let mut args = from_stdin.to_vec();
+    args.extend(["--overwrite", "PORT"]);
+    let r = repo.run_env(&args, "PORT=3000\n", &alice);
+    assert!(r.ok() && r.stderr.contains("replaced  PORT"), "{}", r.all());
+    assert_eq!(repo.value("dev", "PORT", &alice).stdout, "3000");
+    assert_eq!(repo.value("dev", "ONLY_HERE", &alice).stdout, "v-here");
+
+    // All or nothing: production cannot be written, so dev does not change either.
+    let before = repo.read("secrets/dev.env");
+    std::fs::write(repo.path("secrets/production"), "in the way").unwrap();
+    let plan = "[[import]]\nfrom = \"a.env\"\nto = \"dev\"\n[[import]]\nfrom = \"a.env\"\nto = \"production/api\"\n";
+    std::fs::write(repo.path("a.env"), "LATE=v-late\n").unwrap();
+    let r = repo.run_env(&["import", "--plan", "--yes"], plan, &alice);
+    assert!(
+        !r.ok() && r.stderr.contains("nothing was imported"),
+        "{}",
+        r.all()
+    );
+    assert_eq!(repo.read("secrets/dev.env"), before);
+}

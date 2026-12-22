@@ -169,6 +169,17 @@ fn inspect(cwd: &Path, asks: bool) -> Vec<Section> {
                     "not in a git repository; share secrets/ some other way",
                 ),
             };
+            let plain = super::import::plain_env_files(&p.root);
+            if !plain.is_empty() {
+                proj.fix(
+                    Status::Info,
+                    format!(
+                        ".env files in plain text: {}; keyko import can move them to secrets/",
+                        plain.join(", ")
+                    ),
+                    "keyko import --scan",
+                );
+            }
         }
         Ok(None) => proj.fix(
             Status::Warning,

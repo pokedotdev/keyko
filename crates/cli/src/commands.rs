@@ -25,6 +25,7 @@ use crate::sops::{Sops, path_str};
 use crate::{Cmd, Error, PairCmd, PeopleCmd, RecoveryCmd, Result, dotenv, fail, fail_code, info};
 
 mod doctor;
+mod import;
 mod key_cmd;
 mod mcp;
 mod recovery;
@@ -42,6 +43,7 @@ fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::Recovery { cmd: None }
             | Cmd::Audit { .. }
             | Cmd::Run { .. }
+            | Cmd::Import { .. }
             | Cmd::Doctor
     )
 }
@@ -50,7 +52,7 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
     if crate::output::json() && !json_supported(&cmd) {
         return fail_code(
             "JSON_UNSUPPORTED",
-            "--json works with check (without --remote), doctor, whoami, people, recovery, audit and run",
+            "--json works with check (without --remote), doctor, whoami, people, recovery, audit, import and run",
         );
     }
     let cwd = std::env::current_dir().map_err(|e| format!("no current directory: {e}"))?;
@@ -59,6 +61,37 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
         Cmd::Init { name, project } => return init(&cwd, name, project),
         Cmd::Doctor => return doctor::doctor(&cwd),
         Cmd::Mcp => return mcp::serve(cwd),
+        Cmd::Import {
+            file,
+            to,
+            skip,
+            literal,
+            expand,
+            overwrite,
+            plan,
+            scan,
+            dry_run,
+            yes,
+        } => {
+            return import::import(
+                &cwd,
+                import::Options {
+                    file,
+                    entry: import::Entry {
+                        to: to.unwrap_or_default(),
+                        skip,
+                        literal,
+                        expand,
+                        overwrite,
+                        ..Default::default()
+                    },
+                    plan,
+                    scan,
+                    dry_run,
+                    yes,
+                },
+            );
+        }
         Cmd::Join {
             name,
             no_push,
@@ -97,6 +130,7 @@ pub fn dispatch(cmd: Cmd) -> Result<()> {
         | Cmd::Keygen { unlock: true, .. }
         | Cmd::Audit { .. }
         | Cmd::Doctor
+        | Cmd::Import { .. }
         | Cmd::Mcp => {
             unreachable!("handled above")
         }

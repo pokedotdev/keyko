@@ -10,10 +10,24 @@ Run `keyko <command> --help` for every option. A `<target>` names a file in `sec
 | `set <target> NAME` | Sets a value. It asks for it, hidden, or reads it from stdin. Creates the file if needed. |
 | `set <target> NAME --random 32` | Sets 32 random bytes, in hexadecimal. |
 | `unset <target> NAME` | Removes a value. |
+| `import <file> --to <target>` | Moves the values of a `.env` file into `secrets/`. |
 | `names <target>` | Lists the names in a file. Needs no key. |
 | `edit <target>` | Opens the decrypted file in your `$EDITOR`. `sops` keeps a temporary copy while you edit. |
 | `env [branch]` | Shows the environment of a branch. |
 | `pair list\|add\|remove <target> LIST ...` | Manages a value that holds several `name=key` pairs, so you can rotate one at a time. |
+
+### `import`
+
+Copies values from `.env` files into `secrets/`, encrypted. It shows names, never values. See [Migrating](migrating.md#from-env-files) for examples.
+
+- `import --scan` lists the `.env` files of the project and the names in each. It also points out empty values, repeated values, keys that look like production ones, and files committed to git.
+- `import <file> --to <target>` imports one file. Use `-` as the file to read from stdin.
+- `import --plan` reads a [plan](migrating.md#many-files-at-once) from stdin, to import several files at once.
+- `--dry-run` shows what would change. `--yes` does not ask before importing.
+
+It imports everything or nothing, checks that the values open again, and never changes or deletes your `.env` files. If `secrets/` already has another value for a name, it keeps that one, unless you list the name in `--overwrite`.
+
+Coding agents can scan and do dry runs. To import, they give you the command.
 
 ## People and keys
 
@@ -75,7 +89,7 @@ It fails when keyko has a known vulnerability, when your project or settings hav
 
 ## JSON output
 
-Add `--json` to get one JSON object on stdout, for scripts and agents. It works with `check`, `doctor`, `whoami`, `people`, `recovery` and `audit`, and with the errors of `run`.
+Add `--json` to get one JSON object on stdout, for scripts and agents. It works with `check`, `doctor`, `whoami`, `people`, `recovery`, `import` and `audit`, and with the errors of `run`.
 
 ```json
 { "version": 1, "ok": true, "data": { "person": "alice", "levels": ["dev"] } }
@@ -118,6 +132,9 @@ Add `--json` to get one JSON object on stdout, for scripts and agents. It works 
 | `TARGET_NOT_FOUND` | The file does not exist. |
 | `INVALID_TARGET` | The target is not a `.env` file that keyko can use. |
 | `DECRYPT_FAILED` | Your key could not open the file. |
+| `SOURCE_INVALID` | `import` cannot read that `.env` file. The message gives the line. |
+| `PLAN_INVALID` | The plan of `import` has mistakes. The message lists them all. |
+| `VALUE_UNCLEAR` | Programs may read some values in different ways, so `import` needs to know [how to read them](migrating.md#values-that-are-not-clear). |
 | `EXEC_FAILED` | `run` could not start the command. |
 | `CHECK_FAILED` | `check` found errors. |
 | `SECRETS_DIRTY` | `secrets/` has changes that are not committed. |
