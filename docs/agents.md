@@ -62,6 +62,7 @@ Do not allow `mcp(keyko/*)`: it includes `allow_production`.
 | List the names in any file | Yes |
 | Use other levels | Asks you |
 | Save to Dokploy with `sync` | Asks you |
+| Import `.env` files | Plans it, and gives you the command |
 | Open a decrypted file with `edit` | No |
 | Add or remove people, accept invites | No |
 | Install git hooks | No |

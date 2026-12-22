@@ -9,6 +9,7 @@ mod config;
 mod dns;
 mod dokploy;
 mod dotenv;
+mod envfile;
 mod http;
 mod keys;
 mod output;
@@ -121,8 +122,8 @@ pub fn info(message: &str) {
 #[derive(Parser)]
 #[command(version, about, long_about)]
 struct Cli {
-    /// Print JSON, for scripts and agents. For check, doctor, whoami, people, recovery, audit and
-    /// the errors of run.
+    /// Print JSON, for scripts and agents. For check, doctor, whoami, people, recovery, audit,
+    /// import and the errors of run.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -197,6 +198,46 @@ enum Cmd {
         /// Set this many random bytes, in hexadecimal (at least 16).
         #[arg(long, value_name = "BYTES")]
         random: Option<usize>,
+    },
+    /// Move the values of .env files into secrets/, encrypted. Shows names, never values.
+    ///
+    /// One file: keyko import .env --to dev
+    ///
+    /// Several at once: keyko import --plan, with a TOML plan on stdin. Each [[import]] has from
+    /// and to, and optionally only, skip, literal, expand, overwrite and rename = { OLD = "NEW" }.
+    ///
+    /// It never changes or deletes the .env files.
+    Import {
+        /// The .env file, or - to read it from stdin.
+        #[arg(requires = "to")]
+        file: Option<String>,
+        /// Where to import it, such as dev or production/api.
+        #[arg(long, value_name = "TARGET", requires = "file")]
+        to: Option<String>,
+        /// Names to leave out, separated by commas.
+        #[arg(long, value_name = "NAMES", value_delimiter = ',', requires = "file")]
+        skip: Vec<String>,
+        /// Names to keep exactly as written, with their $, # and backslashes.
+        #[arg(long, value_name = "NAMES", value_delimiter = ',', requires = "file")]
+        literal: Vec<String>,
+        /// Names where $OTHER and backslashes are resolved, as a shell does.
+        #[arg(long, value_name = "NAMES", value_delimiter = ',', requires = "file")]
+        expand: Vec<String>,
+        /// Names to replace if secrets/ has another value.
+        #[arg(long, value_name = "NAMES", value_delimiter = ',', requires = "file")]
+        overwrite: Vec<String>,
+        /// Read a plan from stdin.
+        #[arg(long, conflicts_with_all = ["file", "scan"])]
+        plan: bool,
+        /// List the .env files of the project and what they hold, without values.
+        #[arg(long, conflicts_with_all = ["file", "dry_run", "yes"])]
+        scan: bool,
+        /// Show what would change, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not ask before importing.
+        #[arg(long)]
+        yes: bool,
     },
     /// Remove a value.
     Unset { target: String, name: String },

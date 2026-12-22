@@ -36,6 +36,8 @@ keyko check                      # makes sure everything is encrypted
 git add secrets && git commit -m "Add DATABASE_URL"
 ```
 
+Do you already have `.env` files? [Import them](docs/migrating.md#from-env-files) with `keyko import .env --to dev`.
+
 Run `keyko install-hook` to check automatically before each commit that changes `secrets/`.
 
 ## Add a teammate
@@ -80,7 +82,7 @@ See [Agents](docs/agents.md) for other agents and for what they may do.
 | [CI and builds](docs/machines.md) | GitHub Actions, Cloudflare Pages and similar |
 | [Configuration](docs/configuration.md) | `secrets/config.toml` and your personal settings |
 | [Commands](docs/commands.md) | Every command, JSON output and error codes |
-| [Migrating](docs/migrating.md) | From plain SOPS, from tierkey, or to post-quantum keys |
+| [Migrating](docs/migrating.md) | From `.env` files, from plain SOPS, from tierkey, or to post-quantum keys |
 | [Development](docs/development.md) | Building, testing and releasing keyko |
 
 ## Good to know
